@@ -13,7 +13,10 @@ import {
   ConnectionCatalogDocument as RuntimeConnectionCatalogDocument,
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
 } from "@t3tools/client-runtime/platform";
-import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
+import type {
+  DesktopConnectionCatalogSaveResult,
+  PersistedSavedEnvironmentRecord,
+} from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -25,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
@@ -166,11 +170,21 @@ export class DesktopConnectionCatalogStore extends Context.Service<
       | DesktopConnectionCatalogStoreProtectionError
       | DesktopConnectionCatalogStoreWriteError
     >;
+    /**
+     * Saves `catalog` only while the saved catalog is still `previous`, the copy it was made
+     * from, so windows changing the catalog at once cannot drop each other's changes.
+     */
     readonly set: (
       catalog: string,
+      previous: string | null,
     ) => Effect.Effect<
-      boolean,
-      DesktopConnectionCatalogStoreWriteError | DesktopConnectionCatalogStoreProtectionError
+      DesktopConnectionCatalogSaveResult,
+      | DesktopConnectionCatalogStoreReadError
+      | DesktopConnectionCatalogStoreDocumentDecodeError
+      | DesktopConnectionCatalogStoreDecodeError
+      | DesktopConnectionCatalogStoreMigrationError
+      | DesktopConnectionCatalogStoreProtectionError
+      | DesktopConnectionCatalogStoreWriteError
     >;
   }
 >()("@t3tools/desktop/app/DesktopConnectionCatalogStore") {}
@@ -407,10 +421,10 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  const writeCatalog = Effect.fn("desktop.connectionCatalogStore.writeCatalog")(function* (
+  const encryptCatalog = Effect.fn("desktop.connectionCatalogStore.encryptCatalog")(function* (
     catalog: string,
   ) {
-    const encryptedCatalog = Base64.encode(
+    return Base64.encode(
       yield* safeStorage.encryptString(catalog).pipe(
         Effect.mapError(
           (cause) =>
@@ -422,28 +436,36 @@ export const make = Effect.gen(function* () {
         ),
       ),
     );
-    const encoded = yield* encodeEncryptedConnectionCatalogDocumentJson({
-      version: 1,
-      encryptedCatalog,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreWriteError({
-            operation: "encode-document",
-            path: catalogPath,
-            cause,
-          }),
-      ),
-    );
-    const suffix = (yield* random.uuidV4()).replace(/-/g, "");
-    yield* writeDocument({
-      fileSystem,
-      path,
-      catalogPath,
-      contents: `${encoded}\n`,
-      suffix,
-    });
   });
+
+  const writeEncryptedCatalog = Effect.fn("desktop.connectionCatalogStore.writeEncryptedCatalog")(
+    function* (encryptedCatalog: string) {
+      const encoded = yield* encodeEncryptedConnectionCatalogDocumentJson({
+        version: 1,
+        encryptedCatalog,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopConnectionCatalogStoreWriteError({
+              operation: "encode-document",
+              path: catalogPath,
+              cause,
+            }),
+        ),
+      );
+      const suffix = (yield* random.uuidV4()).replace(/-/g, "");
+      yield* writeDocument({
+        fileSystem,
+        path,
+        catalogPath,
+        contents: `${encoded}\n`,
+        suffix,
+      });
+    },
+  );
+
+  const writeCatalog = (catalog: string) =>
+    encryptCatalog(catalog).pipe(Effect.flatMap(writeEncryptedCatalog));
 
   // Electron regenerates its key when the OS keyring entry is lost, orphaning the catalog for
   // good. Read it as empty so the user can reconnect, but keep a copy first: the catalog stays
@@ -516,65 +538,85 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  const migrateLegacyCatalog = Effect.gen(function* () {
-    if (!(yield* encryptionAvailable)) {
-      return Option.none<string>();
-    }
-    const records = yield* savedEnvironments.getRegistry.pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreMigrationError({
-            operation: "read-legacy-registry",
-            catalogPath,
-            cause,
-          }),
-      ),
-    );
-    if (records.length === 0) {
-      return Option.none<string>();
-    }
-    const catalog = yield* migrateSavedEnvironmentRecords(records, savedEnvironments, catalogPath);
-    const encoded = yield* encodeRuntimeConnectionCatalogDocumentJson(catalog).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreMigrationError({
-            operation: "encode-catalog",
-            catalogPath,
-            cause,
-          }),
-      ),
-    );
-    yield* writeCatalog(encoded).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreMigrationError({
-            operation: "persist-catalog",
-            catalogPath,
-            cause,
-          }),
-      ),
-    );
-    return Option.some(encoded);
-  });
+  // Checking the saved catalog and replacing it is one step for all windows, and so is creating
+  // it from the legacy registry.
+  const saveLock = yield* Semaphore.make(1);
 
-  return DesktopConnectionCatalogStore.of({
-    get: Effect.gen(function* () {
-      const document = yield* readDocument(fileSystem, catalogPath);
-      if (Option.isNone(document)) {
-        return yield* migrateLegacyCatalog;
-      }
+  /** `locked` when the caller already holds the save lock. */
+  const migrateLegacyCatalog = Effect.fn("desktop.connectionCatalogStore.migrateLegacyCatalog")(
+    function* (locked: boolean) {
       if (!(yield* encryptionAvailable)) {
         return Option.none<string>();
       }
-      return yield* decryptDocument(document.value);
-    }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),
-    set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog) {
-      if (!(yield* encryptionAvailable)) {
-        return false;
+      const records = yield* savedEnvironments.getRegistry.pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopConnectionCatalogStoreMigrationError({
+              operation: "read-legacy-registry",
+              catalogPath,
+              cause,
+            }),
+        ),
+      );
+      if (records.length === 0) {
+        return Option.none<string>();
       }
-      yield* keepUnreadableCatalog;
-      yield* writeCatalog(catalog);
-      return true;
+      const catalog = yield* migrateSavedEnvironmentRecords(
+        records,
+        savedEnvironments,
+        catalogPath,
+      );
+      const encoded = yield* encodeRuntimeConnectionCatalogDocumentJson(catalog).pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopConnectionCatalogStoreMigrationError({
+              operation: "encode-catalog",
+              catalogPath,
+              cause,
+            }),
+        ),
+      );
+      const persistError = (cause: unknown) =>
+        new DesktopConnectionCatalogStoreMigrationError({
+          operation: "persist-catalog",
+          catalogPath,
+          cause,
+        });
+      const encryptedCatalog = yield* encryptCatalog(encoded).pipe(Effect.mapError(persistError));
+      // Another window may have created or changed the catalog while this one migrated.
+      const createIfMissing = Effect.gen(function* () {
+        const document = yield* readDocument(fileSystem, catalogPath);
+        if (Option.isSome(document)) return yield* decryptDocument(document.value);
+        yield* writeEncryptedCatalog(encryptedCatalog).pipe(Effect.mapError(persistError));
+        return Option.some(encoded);
+      });
+      return yield* locked ? createIfMissing : saveLock.withPermits(1)(createIfMissing);
+    },
+  );
+
+  const read = Effect.fn("desktop.connectionCatalogStore.read")(function* (locked: boolean) {
+    const document = yield* readDocument(fileSystem, catalogPath);
+    if (Option.isNone(document)) {
+      return yield* migrateLegacyCatalog(locked);
+    }
+    if (!(yield* encryptionAvailable)) {
+      return Option.none<string>();
+    }
+    return yield* decryptDocument(document.value);
+  });
+
+  return DesktopConnectionCatalogStore.of({
+    get: read(false),
+    set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog, previous) {
+      return yield* saveLock.withPermits(1)(
+        Effect.gen(function* () {
+          if (!(yield* encryptionAvailable)) return "unavailable" as const;
+          if (Option.getOrNull(yield* read(true)) !== previous) return "stale" as const;
+          yield* keepUnreadableCatalog;
+          yield* writeCatalog(catalog);
+          return "saved" as const;
+        }),
+      );
     }),
   });
 });

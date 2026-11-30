@@ -28,6 +28,7 @@ import { useEnvironmentScope } from "~/state/session";
 import { readPreviewAnnotationTheme } from "./annotationTheme";
 import { useBrowserDefaults } from "./browserDefaults";
 import { useBrowserPointerStore } from "./browserPointerStore";
+import { setDesktopTabHosted } from "./desktopTabHosts";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { openUrlInPreview } from "./openFileInPreview";
 import { rendersServerTabNatively } from "./previewRuntime";
@@ -125,6 +126,7 @@ export function startElectronBrowserHost(): () => void {
         preview.resolveTunnelAccess(requestId, url),
       );
     }),
+    preview.onTabHostChange(setDesktopTabHosted),
   ];
   return () => {
     for (const dispose of disposers) dispose();

@@ -75,6 +75,7 @@ import * as MacPermissions from "../permissions/MacPermissions.ts";
 import * as LoopbackTunnel from "../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as AppleSpeech from "../speech/AppleSpeech.ts";
+import * as PreviewTabHosts from "../preview/TabHosts.ts";
 
 interface StubbedDesktop {
   readonly localEnvironmentEnabled: boolean;
@@ -241,6 +242,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
               throw new Error("unexpected browser partition lookup");
             },
           }),
+          Layer.mock(PreviewTabHosts.PreviewTabHosts, {}),
           stub.fileSystem,
           Layer.mock(NetService.NetService, {}),
           Path.layer,

@@ -55,6 +55,15 @@ const dispatchMenuAction = Effect.fn("desktop.menu.dispatchMenuAction")(function
   });
 });
 
+const openNewWindow = Effect.fn("desktop.menu.openNewWindow")(function* (): Effect.fn.Return<
+  void,
+  DesktopWindow.DesktopWindowError,
+  DesktopWindow.DesktopWindow
+> {
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  yield* desktopWindow.openWindow();
+});
+
 const zoomMainWindow = Effect.fn("desktop.menu.zoomMainWindow")(function* (
   direction: DesktopWindow.MainWindowZoomDirection,
 ): Effect.fn.Return<void, never, DesktopWindow.DesktopWindow> {
@@ -202,6 +211,13 @@ export const make = Effect.gen(function* () {
     const settingsClick = () => {
       runMenuEffect("open-settings", dispatchMenuAction("open-settings"));
     };
+    // No accelerator: the renderer's `window.new` keybinding owns the shortcut, so users can rebind it.
+    const newWindowClick = () => {
+      runMenuEffect("new-window", openNewWindow());
+    };
+    const renameWindowClick = () => {
+      runMenuEffect("rename-window", dispatchMenuAction("rename-window"));
+    };
     const pasteAsTextClick = (
       _item: Electron.MenuItem,
       _window: Electron.BaseWindow | undefined,
@@ -259,6 +275,9 @@ export const make = Effect.gen(function* () {
       {
         label: m(msg({ context: "menu bar title" })`File`),
         submenu: [
+          { label: m(msg("New Window")), click: newWindowClick },
+          { label: m(msg("Rename Window...")), click: renameWindowClick },
+          { type: "separator" },
           ...(environment.platform === "darwin"
             ? []
             : [
@@ -416,6 +435,10 @@ export const make = Effect.gen(function* () {
     );
 
     yield* electronMenu.setApplicationMenu(template);
+    if (environment.platform === "darwin") {
+      // From the Dock, a new window opens on the current Space instead of jumping to another one.
+      yield* electronMenu.setDockMenu([{ label: m(msg("New Window")), click: newWindowClick }]);
+    }
   }).pipe(Effect.withSpan("desktop.menu.configure"));
 
   // Load the saved language before the first build so the menu never starts in English.

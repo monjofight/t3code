@@ -46,6 +46,7 @@ import { DeepMutable } from "effect/Types";
 import {
   createModelSelection,
   draftModelPickMatchesThread,
+  modelSelectionsEqual,
   normalizeCustomModelSlug,
   normalizeModelSlug,
 } from "@t3tools/shared/model";
@@ -96,7 +97,9 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
-import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
+import { subscribeOtherWindowSaves } from "./lib/crossWindowStore";
+import { createDeferredStorage, createMemoryStorage, type StateStorage } from "./lib/storage";
+import { randomUUID } from "./lib/utils";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
@@ -126,110 +129,98 @@ export type DraftId = typeof DraftId.Type;
 
 const COMPOSER_PERSIST_DEBOUNCE_MS = 300;
 
+/**
+ * When a saved entry last changed and which window changed it. Ordered by time, then window ID,
+ * so two windows changing an entry in the same millisecond still get a winner every window agrees on.
+ */
+interface ComposerRevision {
+  readonly at: number;
+  readonly by: string;
+}
+const COMPOSER_WINDOW_ID = randomUUID();
+
+function isNewerRevision(
+  revision: ComposerRevision | undefined,
+  than: ComposerRevision | undefined,
+): boolean {
+  if (revision === undefined) return false;
+  if (than === undefined) return true;
+  return revision.at !== than.at ? revision.at > than.at : revision.by > than.by;
+}
+
+function nextRevision(previous: ComposerRevision | undefined): ComposerRevision {
+  return { at: Math.max(Date.now(), (previous?.at ?? 0) + 1), by: COMPOSER_WINDOW_ID };
+}
+
+function readRevisions(state: unknown): Record<string, ComposerRevision> {
+  const changedAt =
+    state && typeof state === "object" ? (state as { changedAt?: unknown }).changedAt : undefined;
+  if (!changedAt || typeof changedAt !== "object") return {};
+  return Object.fromEntries(
+    Object.entries(changedAt).filter(
+      (entry): entry is [string, ComposerRevision] =>
+        typeof entry[1]?.at === "number" && typeof entry[1]?.by === "string",
+    ),
+  );
+}
+
+/** The revision of each entry this window holds, as hydrated, applied or changed here. */
+let localRevisions: Record<string, ComposerRevision> = {};
+/** The state the last hydration set; its change is a load, not an edit. */
+let hydratedState: object | null = null;
+
+/** Names a text by its content, so one text gets one key and different texts get different keys. */
+function contentHash(text: string): string {
+  let forward = 0x811c9dc5;
+  let reverse = 0x9dc5811c;
+  for (let index = 0; index < text.length; index += 1) {
+    forward = Math.imul(forward ^ text.charCodeAt(index), 0x01000193) >>> 0;
+    reverse = Math.imul(reverse ^ text.charCodeAt(text.length - 1 - index), 0x01000193) >>> 0;
+  }
+  return `${text.length.toString(36)}-${forward.toString(36)}-${reverse.toString(36)}`;
+}
+
+/**
+ * A save may write over a document this window cannot read only once a copy of exactly that
+ * text exists, since it may hold drafts. The copy is for recovery by hand; nothing reads it.
+ * Returns false when the copy failed, and the save waits for the next try.
+ */
+function keepUnreadableComposerSave(raw: string): boolean {
+  const key = `${COMPOSER_DRAFT_STORAGE_KEY}:unreadable:${contentHash(raw)}`;
+  let failure: unknown = "another text already has this key";
+  try {
+    const existing = composerBaseStorage.getItem(key);
+    if (existing === null) composerBaseStorage.setItem(key, raw);
+    if (composerBaseStorage.getItem(key) === raw) return true;
+  } catch (error) {
+    failure = error;
+  }
+  console.warn(
+    "[COMPOSER-DRAFTS] Saved drafts this version cannot read could not be copied, so drafts stay unsaved until a later save can copy them.",
+    failure,
+  );
+  return false;
+}
+
+function readComposerSaveText(): string | null {
+  const raw = composerBaseStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY);
+  return typeof raw === "string" ? raw : null;
+}
+
 type ComposerPersistState =
   | { capturedState: ComposerDraftStoreState }
   | PersistedComposerDraftStoreState;
 
-const composerDraftBaseStorage =
+const composerBaseStorage: StateStorage =
   typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
 
-interface ComposerDraftWrite {
-  readonly text: string;
-  /** This tab's own state as of the write; entries it still matches were not edited here. */
-  readonly local: PersistedComposerDraftStoreState;
-  readonly merged: PersistedComposerDraftStoreState;
-}
-let composerDraftLoadedState: PersistedComposerDraftStoreState | null = null;
-let composerDraftLastWrite: ComposerDraftWrite | null = null;
-let composerDraftPendingWrite: ComposerDraftWrite | null = null;
-
-function readStoredComposerDraftState(): PersistedComposerDraftStoreState | null {
-  const text = composerDraftBaseStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY);
-  if (typeof text !== "string") return null;
-  if (text === composerDraftLastWrite?.text) return composerDraftLastWrite.merged;
-  try {
-    const parsed = JSON.parse(text) as StorageValue<PersistedComposerDraftStoreState>;
-    return parsed.version === COMPOSER_DRAFT_STORAGE_VERSION ? parsed.state : null;
-  } catch {
-    return null;
-  }
-}
-
-function mergeDraftRecord<V>(
-  stored: Readonly<Record<string, V>> | undefined,
-  local: Readonly<Record<string, V>>,
-  baseline: Readonly<Record<string, V>>,
-): Record<string, V> {
-  const merged = { ...stored };
-  for (const key of new Set([...Object.keys(local), ...Object.keys(baseline)])) {
-    if (Equal.equals(local[key], baseline[key])) continue;
-    const value = local[key];
-    if (value === undefined) delete merged[key];
-    else merged[key] = value;
-  }
-  return merged;
-}
-
-/** Writes only what this tab changed since its last write over what other tabs saved since. */
-function mergeComposerDraftStates(
-  stored: PersistedComposerDraftStoreState,
-  local: PersistedComposerDraftStoreState,
-  baseline: PersistedComposerDraftStoreState,
-): PersistedComposerDraftStoreState {
-  const pick = <K extends keyof PersistedComposerDraftStoreState>(key: K) => {
-    const value = Equal.equals(local[key], baseline[key]) ? stored[key] : local[key];
-    return value === undefined ? {} : { [key]: value };
-  };
-  return {
-    draftsByThreadKey: mergeDraftRecord(
-      stored.draftsByThreadKey,
-      local.draftsByThreadKey,
-      baseline.draftsByThreadKey,
-    ),
-    draftThreadsByThreadKey: mergeDraftRecord(
-      stored.draftThreadsByThreadKey,
-      local.draftThreadsByThreadKey,
-      baseline.draftThreadsByThreadKey,
-    ),
-    logicalProjectDraftThreadKeyByLogicalProjectKey: mergeDraftRecord(
-      stored.logicalProjectDraftThreadKeyByLogicalProjectKey,
-      local.logicalProjectDraftThreadKeyByLogicalProjectKey,
-      baseline.logicalProjectDraftThreadKeyByLogicalProjectKey,
-    ),
-    ...pick("stickyModelSelectionByProvider"),
-    ...pick("stickyOptionsByModelByProvider"),
-    ...pick("stickyActiveProvider"),
-  };
-}
-
-function serializeComposerDraftState(value: StorageValue<ComposerPersistState>): string {
-  if (!("capturedState" in value.state)) {
-    return JSON.stringify({ state: value.state, version: value.version });
-  }
-  const local = partializeComposerDraftStoreState(value.state.capturedState);
-  const baseline = composerDraftLastWrite?.local ?? composerDraftLoadedState;
-  const stored = baseline ? readStoredComposerDraftState() : null;
-  const merged = stored && baseline ? mergeComposerDraftStates(stored, local, baseline) : local;
-  const text = JSON.stringify({ state: merged, version: value.version });
-  composerDraftPendingWrite = { text, local, merged };
-  return text;
-}
-
 const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPersistState>>(
-  {
-    getItem: (name) => composerDraftBaseStorage.getItem(name),
-    setItem: (name, text) => {
-      composerDraftBaseStorage.setItem(name, text);
-      if (composerDraftPendingWrite?.text === text)
-        composerDraftLastWrite = composerDraftPendingWrite;
-    },
-    removeItem: (name) => {
-      composerDraftBaseStorage.removeItem(name);
-      composerDraftLoadedState = null;
-      composerDraftLastWrite = null;
-    },
+  composerBaseStorage,
+  (value) => {
+    const state =
+      "capturedState" in value.state ? takeComposerSave(value.state.capturedState) : value.state;
+    return state === null ? null : JSON.stringify({ state, version: value.version });
   },
-  serializeComposerDraftState,
   COMPOSER_PERSIST_DEBOUNCE_MS,
 );
 
@@ -444,6 +435,10 @@ const PersistedComposerDraftStoreState = Schema.Struct({
     Schema.Record(ProviderInstanceId, Schema.Record(Schema.String, ProviderOptionSelections)),
   ),
   stickyActiveProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+  /** When each entry last changed, by revision key; windows keep the newer copy of each. */
+  changedAt: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ at: Schema.Number, by: Schema.String })),
+  ),
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
 
@@ -2637,6 +2632,29 @@ function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
   }
 }
 
+/**
+ * Keeps the same draft when nothing changes. Every change gets a new revision, so a rewrite of an
+ * identical draft would win over another window's newer edit and bounce saves between windows.
+ */
+function withPersistedAttachments(
+  current: ComposerThreadDraftState,
+  persistedAttachments: PersistedComposerImageAttachment[],
+  nonPersistedImageIds: string[],
+): ComposerThreadDraftState {
+  const sameAttachments =
+    current.persistedAttachments.length === persistedAttachments.length &&
+    current.persistedAttachments.every(
+      (attachment, index) =>
+        attachment.id === persistedAttachments[index]!.id &&
+        attachment.dataUrl === persistedAttachments[index]!.dataUrl,
+    );
+  const sameNonPersistedIds =
+    current.nonPersistedImageIds.length === nonPersistedImageIds.length &&
+    current.nonPersistedImageIds.every((id, index) => id === nonPersistedImageIds[index]);
+  if (sameAttachments && sameNonPersistedIds) return current;
+  return { ...current, persistedAttachments, nonPersistedImageIds };
+}
+
 function verifyPersistedAttachments(
   threadKey: string,
   set: (
@@ -2671,11 +2689,8 @@ function verifyPersistedAttachments(
         nonPersistedImageIds.push(image.id);
       }
     }
-    const nextDraft: ComposerThreadDraftState = {
-      ...current,
-      persistedAttachments,
-      nonPersistedImageIds,
-    };
+    const nextDraft = withPersistedAttachments(current, persistedAttachments, nonPersistedImageIds);
+    if (nextDraft === current) return state;
     const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
     if (shouldRemoveDraft(nextDraft)) {
       delete nextDraftsByThreadKey[threadKey];
@@ -4436,11 +4451,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             if (!current) {
               return state;
             }
-            const nextDraft: ComposerThreadDraftState = {
-              ...current,
-              persistedAttachments: [],
-              nonPersistedImageIds: [],
-            };
+            const nextDraft = withPersistedAttachments(current, [], []);
+            if (nextDraft === current) return state;
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
               delete nextDraftsByThreadKey[threadKey];
@@ -4461,13 +4473,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             if (!current) {
               return state;
             }
-            const nextDraft: ComposerThreadDraftState = {
-              ...current,
-              persistedAttachments: attachments,
-              nonPersistedImageIds: current.nonPersistedImageIds.filter(
-                (id) => !attachmentIdSet.has(id),
-              ),
-            };
+            const nextDraft = withPersistedAttachments(
+              current,
+              attachments,
+              current.nonPersistedImageIds.filter((id) => !attachmentIdSet.has(id)),
+            );
+            if (nextDraft === current) return state;
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
               delete nextDraftsByThreadKey[threadKey];
@@ -4518,6 +4529,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+          // Sends clear the draft. Other windows must drop the sent text before the server's reply
+          // makes them rewrite their copy (thread promotion, model cleanup) as a newer edit.
+          try {
+            composerDebouncedStorage.flush();
+          } catch {
+            // A full quota must not fail the send; the cleared draft stays in memory.
+          }
         },
         clearComposerPromptAndImages: (threadRef) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
@@ -4618,7 +4636,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             ([threadKey, draftThread]) => [threadKey, toHydratedDraftThreadState(draftThread)],
           ),
         ) as Record<string, DraftThreadState>;
-        return {
+        const merged = {
           ...currentState,
           draftsByThreadKey,
           draftThreadsByThreadKey,
@@ -4628,12 +4646,357 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
           stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
         };
+        // Revisions come from the same document as the drafts, and change only if the drafts do.
+        localRevisions = readRevisions(persistedState);
+        hydratedState = merged;
+        return merged;
       },
     },
   ),
 );
 
-composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
+/*
+ * Windows share one saved document of drafts, and their saves and storage events can cross. So
+ * each entry carries the time it last changed, every save and every applied save keeps the newer
+ * copy of each entry, and a window whose copy is newer than the saved one saves it again.
+ */
+const REVISION_KEY = {
+  thread: (threadKey: string) => `thread:${threadKey}`,
+  project: (logicalProjectKey: string) => `project:${logicalProjectKey}`,
+  sticky: "sticky",
+} as const;
+/** Changes this old with no entry left are forgotten. */
+const DELETED_REVISION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+let applyingOtherWindowComposerSave = false;
+/**
+ * Threads whose model pick another window made. Only that window knows whether an earlier pick is
+ * still being sent, so only it may release the pick once the thread matches.
+ */
+const otherWindowPickThreadKeys = new Map<string, number>();
+let otherWindowPickMarkCount = 0;
+
+function activeModelPick(draft: ComposerThreadDraftState | undefined): ModelSelection | null {
+  if (!draft?.activeProvider) return null;
+  return draft.modelSelectionByProvider[draft.activeProvider] ?? null;
+}
+
+function samePick(a: ModelSelection | null, b: ModelSelection | null): boolean {
+  return a === b || (a !== null && b !== null && modelSelectionsEqual(a, b));
+}
+
+/** Identifies the other window's latest pick for this thread, or null when this window made it. */
+export function composerModelPickMark(target: ComposerThreadTarget): number | null {
+  const key = resolveComposerDraftKey(composerDraftStore.getState(), target);
+  return key === null ? null : (otherWindowPickThreadKeys.get(key) ?? null);
+}
+
+/**
+ * A turn this window sends carries the draft's pick, so this window now releases it. Pass
+ * `markAtSend` from `composerModelPickMark` when the send awaits after reading the pick: a pick
+ * another window saved in between was not sent, so it stays that window's to release.
+ */
+export function takeOverComposerModelPick(
+  target: ComposerThreadTarget,
+  markAtSend?: number | null,
+): void {
+  const key = resolveComposerDraftKey(composerDraftStore.getState(), target);
+  if (key === null) return;
+  const mark = otherWindowPickThreadKeys.get(key);
+  if (mark === undefined || (markAtSend !== undefined && mark !== markAtSend)) return;
+  otherWindowPickThreadKeys.delete(key);
+  // The model cleanup recomputes on store changes, not on this set.
+  composerDraftStore.setState({});
+}
+/**
+ * Set while every window applies the same server-driven cleanup to its own copy. A window's copy
+ * can lag another window's unsaved edit, such as clearing a draft on send, so its cleanup must
+ * not outrank that edit.
+ */
+let applyingFollowUpComposerChange = false;
+
+/** Edits reach other windows within a save debounce, and a send's clear at once. */
+const FOLLOW_UP_REVISION_LAG_MS = 60_000;
+
+/**
+ * Newer than the copy it changed and older than any edit another window made since. Never older
+ * than the lag, so a deletion it records is not forgotten as soon as it is saved.
+ */
+function followUpRevision(previous: ComposerRevision | undefined): ComposerRevision {
+  return {
+    at: Math.max((previous?.at ?? 0) + 1, Date.now() - FOLLOW_UP_REVISION_LAG_MS),
+    by: COMPOSER_WINDOW_ID,
+  };
+}
+
+function addChangedKeys(
+  target: Set<string>,
+  revisionKey: (key: string) => string,
+  next: Readonly<Record<string, unknown>>,
+  previous: Readonly<Record<string, unknown>>,
+): void {
+  if (next === previous) return;
+  for (const key of Object.keys(next)) {
+    if (next[key] !== previous[key]) target.add(revisionKey(key));
+  }
+  for (const key of Object.keys(previous)) {
+    if (!(key in next)) target.add(revisionKey(key));
+  }
+}
+
+composerDraftStore.subscribe((state, previous) => {
+  // Hydration sets the revisions with the drafts; it is a load, not an edit.
+  if (state === hydratedState) {
+    hydratedState = null;
+    return;
+  }
+  if (applyingOtherWindowComposerSave) return;
+  if (state.draftsByThreadKey !== previous.draftsByThreadKey) {
+    for (const [key, draft] of Object.entries(state.draftsByThreadKey)) {
+      const before = previous.draftsByThreadKey[key];
+      if (draft !== before && !samePick(activeModelPick(draft), activeModelPick(before))) {
+        otherWindowPickThreadKeys.delete(key);
+      }
+    }
+  }
+  const changed = new Set<string>();
+  addChangedKeys(changed, REVISION_KEY.thread, state.draftsByThreadKey, previous.draftsByThreadKey);
+  addChangedKeys(
+    changed,
+    REVISION_KEY.thread,
+    state.draftThreadsByThreadKey,
+    previous.draftThreadsByThreadKey,
+  );
+  addChangedKeys(
+    changed,
+    REVISION_KEY.project,
+    state.logicalProjectDraftThreadKeyByLogicalProjectKey,
+    previous.logicalProjectDraftThreadKeyByLogicalProjectKey,
+  );
+  if (
+    state.stickyModelSelectionByProvider !== previous.stickyModelSelectionByProvider ||
+    state.stickyOptionsByModelByProvider !== previous.stickyOptionsByModelByProvider ||
+    state.stickyActiveProvider !== previous.stickyActiveProvider
+  ) {
+    changed.add(REVISION_KEY.sticky);
+  }
+  for (const key of changed) {
+    localRevisions[key] = applyingFollowUpComposerChange
+      ? followUpRevision(localRevisions[key])
+      : nextRevision(localRevisions[key]);
+  }
+});
+
+/**
+ * Reads a saved document the way hydration does: the current version as is, an older one through
+ * the migrations. Null when this window cannot read it (bad JSON, a newer version).
+ */
+function parseComposerSave(raw: string | null): PersistedComposerDraftStoreState | null {
+  if (raw === null) return null;
+  try {
+    const saved = JSON.parse(raw) as Partial<StorageValue<unknown>> | null;
+    const version = saved?.version;
+    if (typeof version !== "number" || version > COMPOSER_DRAFT_STORAGE_VERSION) return null;
+    const state =
+      version === COMPOSER_DRAFT_STORAGE_VERSION
+        ? normalizeCurrentPersistedComposerDraftStoreState(saved?.state)
+        : migratePersistedComposerDraftStoreState(saved?.state);
+    return { ...state, changedAt: readRevisions(saved?.state) };
+  } catch {
+    return null;
+  }
+}
+
+function readComposerSave(): PersistedComposerDraftStoreState | null {
+  const raw = readComposerSaveText();
+  return raw === null ? null : parseComposerSave(raw);
+}
+
+/** Starts from `base` and takes `other`'s entry wherever `takeOther` says its copy is newer. */
+function takeNewerEntries<Base, Other>(
+  base: Readonly<Record<string, Base>>,
+  other: Readonly<Record<string, Other>>,
+  takeOther: (key: string) => boolean,
+  convert: (value: Other, current: Base | undefined) => Base,
+): Record<string, Base> {
+  let next: Record<string, Base> | null = null;
+  for (const key of new Set([...Object.keys(base), ...Object.keys(other)])) {
+    if (!takeOther(key)) continue;
+    next ??= { ...base };
+    const value = other[key];
+    if (value === undefined) delete next[key];
+    else next[key] = convert(value, base[key]);
+  }
+  return next ?? (base as Record<string, Base>);
+}
+
+function pickSticky(
+  state: PersistedComposerDraftStoreState,
+): Pick<
+  PersistedComposerDraftStoreState,
+  "stickyModelSelectionByProvider" | "stickyOptionsByModelByProvider" | "stickyActiveProvider"
+> {
+  return {
+    stickyModelSelectionByProvider: state.stickyModelSelectionByProvider ?? {},
+    stickyOptionsByModelByProvider: state.stickyOptionsByModelByProvider ?? {},
+    stickyActiveProvider: state.stickyActiveProvider ?? null,
+  };
+}
+
+/**
+ * What to write when the debounced save runs: the newer copy of each entry. Null skips this
+ * save when the stored document is unreadable and could not be copied first.
+ */
+function takeComposerSave(state: ComposerDraftStoreState): PersistedComposerDraftStoreState | null {
+  const local = partializeComposerDraftStoreState(state);
+  const raw = readComposerSaveText();
+  const saved = raw === null ? null : parseComposerSave(raw);
+  if (raw !== null && saved === null && !keepUnreadableComposerSave(raw)) return null;
+  const savedRevisions = saved?.changedAt ?? {};
+  const localIsNewer = (key: string) => isNewerRevision(localRevisions[key], savedRevisions[key]);
+  const keepLocal = <Value>(value: Value) => value;
+  const document =
+    saved === null
+      ? local
+      : {
+          draftsByThreadKey: takeNewerEntries(
+            saved.draftsByThreadKey,
+            local.draftsByThreadKey,
+            (key) => localIsNewer(REVISION_KEY.thread(key)),
+            keepLocal,
+          ),
+          draftThreadsByThreadKey: takeNewerEntries(
+            saved.draftThreadsByThreadKey,
+            local.draftThreadsByThreadKey,
+            (key) => localIsNewer(REVISION_KEY.thread(key)),
+            keepLocal,
+          ),
+          logicalProjectDraftThreadKeyByLogicalProjectKey: takeNewerEntries(
+            saved.logicalProjectDraftThreadKeyByLogicalProjectKey,
+            local.logicalProjectDraftThreadKeyByLogicalProjectKey,
+            (key) => localIsNewer(REVISION_KEY.project(key)),
+            keepLocal,
+          ),
+          ...pickSticky(localIsNewer(REVISION_KEY.sticky) ? local : saved),
+        };
+  const changedAt: Record<string, ComposerRevision> = { ...savedRevisions };
+  for (const [key, revision] of Object.entries(localRevisions)) {
+    if (isNewerRevision(revision, changedAt[key])) changedAt[key] = revision;
+  }
+  const forgetBefore = Date.now() - DELETED_REVISION_TTL_MS;
+  for (const [key, revision] of Object.entries(changedAt)) {
+    if (revision.at < forgetBefore && !composerSaveHasEntry(document, key)) delete changedAt[key];
+  }
+  return { ...document, changedAt };
+}
+
+function composerSaveHasEntry(document: PersistedComposerDraftStoreState, key: string): boolean {
+  if (key === REVISION_KEY.sticky) return true;
+  const threadKey = key.slice("thread:".length);
+  if (key === REVISION_KEY.thread(threadKey)) {
+    return threadKey in document.draftsByThreadKey || threadKey in document.draftThreadsByThreadKey;
+  }
+  return key.slice("project:".length) in document.logicalProjectDraftThreadKeyByLogicalProjectKey;
+}
+
+/** A save holds file names but not their bytes, and leaves out images still being saved. */
+function hydrateOtherWindowDraft(
+  saved: PersistedComposerThreadDraftState,
+  live: ComposerThreadDraftState | undefined,
+): ComposerThreadDraftState {
+  const draft = toHydratedThreadDraft(saved);
+  if (live === undefined) return draft;
+  const liveFiles = new Map(live.files.map((file) => [file.id, file.file]));
+  const liveImages = new Map(live.images.map((image) => [image.id, image]));
+  const savedImageIds = new Set(draft.images.map((image) => image.id));
+  const unsavedImageIds = new Set(live.nonPersistedImageIds);
+  return {
+    ...draft,
+    files: draft.files.map((file) => {
+      const liveFile = liveFiles.get(file.id);
+      return liveFile ? { ...file, file: liveFile } : file;
+    }),
+    images: [
+      ...draft.images.map((image) => liveImages.get(image.id) ?? image),
+      ...live.images.filter(
+        (image) => unsavedImageIds.has(image.id) && !savedImageIds.has(image.id),
+      ),
+    ],
+    nonPersistedImageIds: live.nonPersistedImageIds.filter((id) => !savedImageIds.has(id)),
+  };
+}
+
+/**
+ * Another window saved. Reads the current save, not the event's value, which may be older than
+ * this window's own last save, and takes each entry whose saved copy is newer.
+ */
+function applyOtherWindowComposerSave(): void {
+  const saved = readComposerSave();
+  if (saved === null) return;
+  const savedRevisions = saved.changedAt ?? {};
+  const savedIsNewer = (key: string) => isNewerRevision(savedRevisions[key], localRevisions[key]);
+  const state = composerDraftStore.getState();
+  const next: Partial<ComposerDraftStoreState> = {};
+  const draftsByThreadKey = takeNewerEntries(
+    state.draftsByThreadKey,
+    saved.draftsByThreadKey,
+    (key) => savedIsNewer(REVISION_KEY.thread(key)),
+    hydrateOtherWindowDraft,
+  );
+  if (draftsByThreadKey !== state.draftsByThreadKey) {
+    next.draftsByThreadKey = draftsByThreadKey;
+    for (const key of Object.keys({ ...state.draftsByThreadKey, ...saved.draftsByThreadKey })) {
+      if (!savedIsNewer(REVISION_KEY.thread(key))) continue;
+      const pick = activeModelPick(draftsByThreadKey[key]);
+      if (pick === null) otherWindowPickThreadKeys.delete(key);
+      else if (!samePick(pick, activeModelPick(state.draftsByThreadKey[key]))) {
+        otherWindowPickThreadKeys.set(key, ++otherWindowPickMarkCount);
+      }
+    }
+  }
+  const draftThreadsByThreadKey = takeNewerEntries(
+    state.draftThreadsByThreadKey,
+    saved.draftThreadsByThreadKey,
+    (key) => savedIsNewer(REVISION_KEY.thread(key)),
+    toHydratedDraftThreadState,
+  );
+  if (draftThreadsByThreadKey !== state.draftThreadsByThreadKey) {
+    next.draftThreadsByThreadKey = draftThreadsByThreadKey;
+  }
+  const logicalProjectKeys = takeNewerEntries(
+    state.logicalProjectDraftThreadKeyByLogicalProjectKey,
+    saved.logicalProjectDraftThreadKeyByLogicalProjectKey,
+    (key) => savedIsNewer(REVISION_KEY.project(key)),
+    (threadKey) => threadKey,
+  );
+  if (logicalProjectKeys !== state.logicalProjectDraftThreadKeyByLogicalProjectKey) {
+    next.logicalProjectDraftThreadKeyByLogicalProjectKey = logicalProjectKeys;
+  }
+  if (savedIsNewer(REVISION_KEY.sticky)) Object.assign(next, pickSticky(saved));
+
+  let localIsNewer = false;
+  for (const key of new Set([...Object.keys(savedRevisions), ...Object.keys(localRevisions)])) {
+    if (savedIsNewer(key)) localRevisions[key] = savedRevisions[key]!;
+    else if (isNewerRevision(localRevisions[key], savedRevisions[key])) localIsNewer = true;
+  }
+  if (Object.keys(next).length > 0) {
+    applyingOtherWindowComposerSave = true;
+    try {
+      // The store's own save follows, keeping this window's newer entries.
+      composerDraftStore.setState(next);
+    } finally {
+      applyingOtherWindowComposerSave = false;
+    }
+  } else if (localIsNewer) {
+    // The other window wrote over a change of this one, so save it again.
+    composerPersistStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, {
+      state: { capturedState: state },
+      version: COMPOSER_DRAFT_STORAGE_VERSION,
+    });
+  }
+}
+
+subscribeOtherWindowSaves(COMPOSER_DRAFT_STORAGE_KEY, applyOtherWindowComposerSave);
 
 export const useComposerDraftStore = composerDraftStore;
 
@@ -4661,6 +5024,7 @@ export function subscribeComposerDraftModelReconciliation(input: {
     for (const [key, draft] of Object.entries(state.draftsByThreadKey)) {
       // Local drafts can materialize a shell before their first turn is submitted.
       if (state.draftThreadsByThreadKey[key] || draft.activeProvider === null) continue;
+      if (otherWindowPickThreadKeys.has(key)) continue;
       const ref = parseScopedThreadKey(key);
       const pick = draft.modelSelectionByProvider[draft.activeProvider];
       if (!ref || !pick || !threadKeys.has(key)) continue;
@@ -4687,17 +5051,22 @@ export function subscribeComposerDraftModelReconciliation(input: {
     matchesAtom,
     (matches) => {
       if (matches.length === 0) return;
-      composerDraftStore.setState((state) => {
-        const drafts = { ...state.draftsByThreadKey };
-        for (const [key, matchedDraft] of matches) {
-          if (drafts[key] !== matchedDraft) continue;
-          const { modelSelectionExplicit: _explicit, ...retained } = matchedDraft;
-          const draft = { ...retained, activeProvider: null, modelSelectionByProvider: {} };
-          if (shouldRemoveDraft(draft)) delete drafts[key];
-          else drafts[key] = draft;
-        }
-        return { draftsByThreadKey: drafts };
-      });
+      applyingFollowUpComposerChange = true;
+      try {
+        composerDraftStore.setState((state) => {
+          const drafts = { ...state.draftsByThreadKey };
+          for (const [key, matchedDraft] of matches) {
+            if (drafts[key] !== matchedDraft) continue;
+            const { modelSelectionExplicit: _explicit, ...retained } = matchedDraft;
+            const draft = { ...retained, activeProvider: null, modelSelectionByProvider: {} };
+            if (shouldRemoveDraft(draft)) delete drafts[key];
+            else drafts[key] = draft;
+          }
+          return { draftsByThreadKey: drafts };
+        });
+      } finally {
+        applyingFollowUpComposerChange = false;
+      }
     },
     { immediate: true },
   );

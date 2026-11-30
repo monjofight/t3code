@@ -1451,6 +1451,197 @@ describe("PreviewManager", () => {
     ),
   );
 
+  for (const replacementRegisters of ["after", "during"] as const) {
+    effectIt.effect(
+      `hands a moved page's load to the webview that registers ${replacementRegisters} the move`,
+      () =>
+        withManager((manager) =>
+          Effect.gen(function* () {
+            const previous = makeFaviconWebContents({ id: 42 });
+            const replacement = makeFaviconWebContents({ id: 43, url: "about:blank" });
+            fromId.mockImplementation((id) =>
+              id === 42 ? previous.webContents : replacement.webContents,
+            );
+            let markLoadStarted!: () => void;
+            const loadStarted = new Promise<void>((resolve) => {
+              markLoadStarted = resolve;
+            });
+            let destroyPrevious!: () => void;
+            previous.loadURL.mockImplementationOnce(() => {
+              // Loading starts before the URL commits, so the old page still reports its old URL.
+              previous.listeners.get("did-start-loading")?.();
+              markLoadStarted();
+              return new Promise<void>((_resolve, reject) => {
+                // Electron fails a load with ERR_FAILED when its webContents is destroyed mid-load.
+                destroyPrevious = () => {
+                  previous.setDestroyed(true);
+                  previous.listeners.get("destroyed")?.();
+                  reject(new Error("ERR_FAILED (-2) loading 'https://example.com/'"));
+                };
+              });
+            });
+            yield* manager.createTab("tab_moved");
+            yield* manager.registerWebview("tab_moved", 42);
+
+            const navigation = yield* manager
+              .navigate("tab_moved", "https://example.com/")
+              .pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Effect.promise(() => loadStarted);
+            yield* Effect.yieldNow;
+            if (replacementRegisters === "during") yield* manager.registerWebview("tab_moved", 43);
+            destroyPrevious();
+            yield* Fiber.join(navigation);
+            if (replacementRegisters === "after") yield* manager.registerWebview("tab_moved", 43);
+            yield* Effect.yieldNow;
+
+            expect(replacement.loadURL).toHaveBeenCalledWith("https://example.com/");
+          }),
+        ),
+    );
+  }
+
+  effectIt.effect("hands off a load when a busy page moves while its script is probed", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const previous = makeFaviconWebContents({ id: 42 });
+        const replacement = makeFaviconWebContents({ id: 43, url: "about:blank" });
+        fromId.mockImplementation((id) =>
+          id === 42 ? previous.webContents : replacement.webContents,
+        );
+        const probed = yield* Deferred.make<void>();
+        let moved = false;
+        Object.assign(previous.webContents, {
+          // As in Electron, a destroyed webContents throws on use.
+          getURL: () => {
+            if (moved) throw new Error("Object has been destroyed");
+            return "http://localhost:3200/";
+          },
+          debugger: {
+            isAttached: () => false,
+            attach: vi.fn(),
+            sendCommand: async (method: string) => {
+              if (method !== "Runtime.evaluate") return;
+              Deferred.doneUnsafe(probed, Effect.void);
+              await new Promise(() => {});
+            },
+            on: vi.fn(),
+            off: vi.fn(),
+          },
+        });
+        yield* manager.createTab("tab_moved_busy");
+        yield* manager.registerWebview("tab_moved_busy", 42);
+
+        const navigation = yield* manager
+          .navigate("tab_moved_busy", "https://example.com/")
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(probed);
+        moved = true;
+        previous.setDestroyed(true);
+        previous.listeners.get("destroyed")?.();
+        yield* TestClock.adjust(1_000);
+        yield* Fiber.join(navigation);
+        yield* manager.registerWebview("tab_moved_busy", 43);
+        yield* Effect.yieldNow;
+
+        expect(previous.loadURL).not.toHaveBeenCalled();
+        expect(replacement.loadURL).toHaveBeenCalledWith("https://example.com/");
+      }),
+    ),
+  );
+
+  effectIt.effect("settles a moved page's load that the new webview already finished", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const previous = makeFaviconWebContents({ id: 42 });
+        const replacement = makeFaviconWebContents({ id: 43, url: "https://example.com/" });
+        fromId.mockImplementation((id) =>
+          id === 42 ? previous.webContents : replacement.webContents,
+        );
+        let markLoadStarted!: () => void;
+        const loadStarted = new Promise<void>((resolve) => {
+          markLoadStarted = resolve;
+        });
+        let destroyPrevious!: () => void;
+        previous.loadURL.mockImplementationOnce(() => {
+          markLoadStarted();
+          return new Promise<void>((_resolve, reject) => {
+            destroyPrevious = () => {
+              previous.setDestroyed(true);
+              previous.listeners.get("destroyed")?.();
+              reject(new Error("ERR_FAILED (-2) loading 'https://example.com/'"));
+            };
+          });
+        });
+        yield* manager.createTab("tab_moved_loaded");
+        yield* manager.registerWebview("tab_moved_loaded", 42);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => {
+            states.push(state);
+          }),
+        );
+
+        const navigation = yield* manager
+          .navigate("tab_moved_loaded", "https://example.com/")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Effect.promise(() => loadStarted);
+        yield* manager.registerWebview("tab_moved_loaded", 43);
+        destroyPrevious();
+        yield* Fiber.join(navigation);
+
+        expect(replacement.loadURL).not.toHaveBeenCalled();
+        expect(states.at(-1)).toMatchObject({
+          webContentsId: 43,
+          navStatus: { kind: "Success", url: "https://example.com/" },
+        });
+      }),
+    ),
+  );
+
+  effectIt.effect("does not hand off a moved page's load once a newer navigation started", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const previous = makeFaviconWebContents({ id: 42 });
+        const replacement = makeFaviconWebContents({ id: 43, url: "about:blank" });
+        fromId.mockImplementation((id) =>
+          id === 42 ? previous.webContents : replacement.webContents,
+        );
+        let markLoadStarted!: () => void;
+        const loadStarted = new Promise<void>((resolve) => {
+          markLoadStarted = resolve;
+        });
+        let destroyPrevious!: () => void;
+        previous.loadURL.mockImplementationOnce(() => {
+          markLoadStarted();
+          // The fake keeps one listener per event, and the newer navigate adds its own.
+          const staleDestroyedListener = previous.listeners.get("destroyed");
+          return new Promise<void>((_resolve, reject) => {
+            destroyPrevious = () => {
+              previous.setDestroyed(true);
+              staleDestroyedListener?.();
+              reject(new Error("ERR_FAILED (-2) loading 'https://example.com/old'"));
+            };
+          });
+        });
+        yield* manager.createTab("tab_moved_superseded");
+        yield* manager.registerWebview("tab_moved_superseded", 42);
+
+        const stale = yield* manager
+          .navigate("tab_moved_superseded", "https://example.com/old")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Effect.promise(() => loadStarted);
+        yield* manager.navigate("tab_moved_superseded", "https://example.com/new");
+        destroyPrevious();
+        yield* Fiber.join(stale);
+        yield* manager.registerWebview("tab_moved_superseded", 43);
+        yield* Effect.yieldNow;
+
+        expect(replacement.loadURL).toHaveBeenCalledWith("https://example.com/new");
+        expect(replacement.loadURL).not.toHaveBeenCalledWith("https://example.com/old");
+      }),
+    ),
+  );
+
   effectIt.effect("detaches through the pinned debugger after the webview is destroyed", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -2125,7 +2316,7 @@ describe("PreviewManager", () => {
             .mockReturnValueOnce(first.promise)
             .mockReturnValueOnce(second.promise);
           const hostThrottling = vi.fn();
-          yield* manager.setMainWindow({
+          yield* manager.addAppWindow({
             isDestroyed: () => false,
             once: vi.fn(),
             webContents: { setBackgroundThrottling: hostThrottling },
@@ -2240,7 +2431,7 @@ describe("PreviewManager", () => {
         yield* manager.createTab("tab_capture_throttling_2");
         yield* manager.registerWebview("tab_capture_throttling_1", 41);
         yield* manager.registerWebview("tab_capture_throttling_2", 42);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn(),
           webContents: { setBackgroundThrottling },
@@ -2277,7 +2468,7 @@ describe("PreviewManager", () => {
 
         yield* manager.createTab("tab_capture_throttling_failure");
         yield* manager.registerWebview("tab_capture_throttling_failure", 42);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn(),
           webContents: { setBackgroundThrottling },
@@ -2327,7 +2518,7 @@ describe("PreviewManager", () => {
         fromId.mockReturnValue(guest);
         yield* manager.createTab("tab_shutdown");
         yield* manager.registerWebview("tab_shutdown", 42);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: (event: string, listener: () => void) => windowEvents.set(event, listener),
           webContents: { setBackgroundThrottling: vi.fn() },
@@ -2353,7 +2544,7 @@ describe("PreviewManager", () => {
         yield* Deferred.await(cleanupStarted);
         let destroyed = false;
         const replacement = yield* manager
-          .setMainWindow({
+          .addAppWindow({
             isDestroyed: () => destroyed,
             once: vi.fn(),
             webContents: { setBackgroundThrottling: vi.fn() },
@@ -2399,14 +2590,14 @@ describe("PreviewManager", () => {
 
         yield* manager.createTab("tab_replaced_window_close");
         yield* manager.registerWebview("tab_replaced_window_close", 42);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn((event: string, listener: () => void) => {
             if (event === "closed") closeFirstWindow = listener;
           }),
           webContents: { setBackgroundThrottling: firstWindowThrottling },
         } as never);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn(),
           webContents: { setBackgroundThrottling: replacementWindowThrottling },
@@ -2445,7 +2636,7 @@ describe("PreviewManager", () => {
         yield* manager.createTab("tab_window_close_race");
         yield* manager.registerWebview("tab_window_close_recording", 42);
         yield* manager.registerWebview("tab_window_close_race", 43);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn((event: string, listener: () => void) => {
             if (event === "closed") closeMainWindow = listener;
@@ -2471,7 +2662,7 @@ describe("PreviewManager", () => {
         host.displayMediaHandler()?.({ frame: host.mainFrame }, (value) => grants.push(value));
         expect(grants).toEqual([{}]);
 
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn(),
           webContents: { setBackgroundThrottling: replacementWindowThrottling },
@@ -2506,7 +2697,7 @@ describe("PreviewManager", () => {
 
         yield* manager.createTab("tab_window_close_warmup");
         yield* manager.registerWebview("tab_window_close_warmup", 42);
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn((event: string, listener: () => void) => {
             if (event === "closed") closeMainWindow = listener;
@@ -2657,7 +2848,7 @@ describe("PreviewManager", () => {
         ) as unknown as typeof contents.debugger.sendCommand;
         fromId.mockReturnValue(contents);
         const manager = yield* PreviewManager.PreviewManager;
-        yield* manager.setMainWindow({
+        yield* manager.addAppWindow({
           isDestroyed: () => false,
           once: vi.fn(),
           webContents: mainWebContents,

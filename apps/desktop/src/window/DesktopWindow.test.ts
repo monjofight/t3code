@@ -69,12 +69,12 @@ const environmentInput = {
   runningUnderArm64Translation: false,
 } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
 
-function makeFakeBrowserWindow() {
+function makeFakeBrowserWindow(webContentsId = 1) {
   const windowListeners = new Map<string, (...args: readonly unknown[]) => void>();
   const webContentsListeners = new Map<string, (...args: readonly unknown[]) => void>();
   let zoomLevel = 0;
   const webContents = {
-    id: 1,
+    id: webContentsId,
     session: {
       setPermissionRequestHandler: vi.fn(),
       availableSpellCheckerLanguages: ["en-GB", "en-US"],
@@ -148,6 +148,7 @@ function makeFakeBrowserWindow() {
   return {
     window: window as unknown as Electron.BrowserWindow,
     getBounds: window.getBounds,
+    setTitle: window.setTitle,
     getNormalBounds: window.getNormalBounds,
     isDestroyed: window.isDestroyed,
     isFullScreen: window.isFullScreen,
@@ -180,6 +181,7 @@ const layerDesktopClientSettings = Layer.mock(DesktopClientSettings.DesktopClien
 
 const layerElectronApp = Layer.mock(ElectronApp.ElectronApp)({
   quit: Effect.void,
+  preferredSystemLanguages: Effect.succeed(["en-US"]),
 });
 
 const layerDesktopAssets = Layer.succeed(DesktopAssets.DesktopAssets, {
@@ -209,6 +211,7 @@ const layerDesktopServerExposure = Layer.succeed(DesktopServerExposure.DesktopSe
 const layerElectronMenu = Layer.succeed(ElectronMenu.ElectronMenu, {
   pasteAndMatchStyle: Effect.void,
   setApplicationMenu: () => Effect.void,
+  setDockMenu: () => Effect.void,
   popupTemplate: () => Effect.void,
   showContextMenu: () => Effect.succeedNone,
 } satisfies ElectronMenu.ElectronMenu["Service"]);
@@ -219,7 +222,7 @@ const layerElectronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
   onUpdated: () => Effect.void,
 } satisfies ElectronTheme.ElectronTheme["Service"]);
 
-const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
+const makeLayerDesktopEnvironment = (platform: NodeJS.Platform) =>
   DesktopEnvironment.layer({ ...environmentInput, platform }).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -231,8 +234,7 @@ const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
       ),
     ),
   );
-
-const layerDesktopEnvironment = layerDesktopEnvironmentFor(environmentInput.platform);
+const layerDesktopEnvironment = makeLayerDesktopEnvironment(environmentInput.platform);
 
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(
   DesktopAppSettings.DesktopWindowBoundsSchema,
@@ -246,6 +248,7 @@ function layerTest(input: {
   readonly desktopSettings?: DesktopAppSettings.DesktopSettings;
   readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
   readonly mainWindowMaximizedUpdates?: boolean[];
+  readonly mainWindowNameUpdates?: Array<string | null>;
   readonly beforeMainWindowBoundsUpdate?: (
     bounds: DesktopAppSettings.DesktopWindowBounds,
   ) => Effect.Effect<void>;
@@ -266,6 +269,8 @@ function layerTest(input: {
   }>;
   readonly primaryPasteEnabled?: boolean;
   readonly previewPasskeyBridgeEnabled?: boolean;
+  /** App windows besides main, less recently focused. */
+  readonly otherWindows?: ReadonlyArray<Electron.BrowserWindow>;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -291,6 +296,16 @@ function layerTest(input: {
         }
         return { settings: desktopSettings, changed };
       }),
+    setMainWindowName: (name) =>
+      Effect.sync(() => {
+        const changed = desktopSettings.mainWindowName !== name;
+        if (changed) {
+          desktopSettings = { ...desktopSettings, mainWindowName: name };
+          input.mainWindowNameUpdates?.push(name);
+        }
+        return { settings: desktopSettings, changed };
+      }),
+    setAdditionalWindows: () => Effect.succeed({ settings: desktopSettings, changed: false }),
     setServerExposureMode: () => Effect.die("unexpected server exposure update"),
     setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
     setUpdateChannel: () => Effect.die("unexpected update channel change"),
@@ -319,6 +334,13 @@ function layerTest(input: {
       input.focusedWindow === undefined
         ? Ref.get(input.mainWindow)
         : Effect.succeedSome(input.focusedWindow),
+    appWindows: Ref.get(input.mainWindow).pipe(
+      Effect.map((main) => [
+        ...Option.toArray(main),
+        ...(input.otherWindows ?? []).filter((window) => Option.getOrUndefined(main) !== window),
+      ]),
+    ),
+    appWindowForSender: () => Ref.get(input.mainWindow),
     setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
     clearMain: () => Ref.set(input.mainWindow, Option.none()),
     prepareReveal: () => Effect.succeed(false),
@@ -346,7 +368,7 @@ function layerTest(input: {
         }),
         input.platform === undefined
           ? layerDesktopEnvironment
-          : layerDesktopEnvironmentFor(input.platform),
+          : makeLayerDesktopEnvironment(input.platform),
         layerDesktopAppSettings,
         layerDesktopClientSettings,
         layerDesktopServerExposure,
@@ -355,6 +377,7 @@ function layerTest(input: {
         Layer.succeed(ElectronMenu.ElectronMenu, {
           pasteAndMatchStyle: Effect.void,
           setApplicationMenu: () => Effect.void,
+          setDockMenu: () => Effect.void,
           showContextMenu: () => Effect.succeedNone,
           popupTemplate: input.onPopupTemplate ?? (() => Effect.void),
         }),
@@ -379,7 +402,7 @@ function layerTest(input: {
         }),
         Layer.mock(PreviewManager.PreviewManager)({
           getBrowserSession: () => Effect.succeed({} as Electron.Session),
-          setMainWindow: input.setPreviewMainWindow ?? (() => Effect.void),
+          addAppWindow: input.setPreviewMainWindow ?? (() => Effect.void),
           prepareWebview: () => Effect.void,
           isBrowserPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
           getBrowserPartition: () => Effect.succeed("persist:t3code-preview-test"),
@@ -450,6 +473,8 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
       main: Ref.get(mainWindow),
       currentMainOrFirst,
       focusedMainOrFirst: currentMainOrFirst,
+      appWindows: Ref.get(mainWindow).pipe(Effect.map(Option.toArray)),
+      appWindowForSender: () => Ref.get(mainWindow),
       setMain: (window) => Ref.set(mainWindow, Option.some(window)),
       clearMain: () => Ref.set(mainWindow, Option.none()),
       prepareReveal: () => Effect.succeed(false),
@@ -491,7 +516,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           }),
           Layer.mock(PreviewManager.PreviewManager)({
             getBrowserSession: () => Effect.succeed({} as Electron.Session),
-            setMainWindow: () => Effect.void,
+            addAppWindow: () => Effect.void,
             isBrowserPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
             getBrowserPartition: () => Effect.succeed("persist:t3code-preview-test"),
           }),
@@ -546,6 +571,34 @@ describe("DesktopWindow", () => {
         DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE,
       );
     }
+  });
+
+  it("cascades a new window from its source and wraps to the display corner when it would overflow", () => {
+    const display = { x: 0, y: 0, width: 1920, height: 1080 };
+    assert.deepEqual(
+      DesktopWindow.resolveCascadedWindowBounds(
+        { x: 100, y: 80, width: 1200, height: 800 },
+        display,
+      ),
+      { x: 128, y: 108, width: 1200, height: 800 },
+    );
+    assert.deepEqual(
+      DesktopWindow.resolveCascadedWindowBounds(
+        { x: 700, y: 260, width: 1200, height: 800 },
+        display,
+      ),
+      { x: 0, y: 0, width: 1200, height: 800 },
+    );
+  });
+
+  it("reads a window's renderer route from its hash URL and drops unsafe ones", () => {
+    assert.equal(
+      DesktopWindow.readRendererRoute("t3://app/#/env-1/thread%201"),
+      "/env-1/thread%201",
+    );
+    assert.isNull(DesktopWindow.readRendererRoute("t3://app/"));
+    assert.isNull(DesktopWindow.readRendererRoute("t3://app/#//evil.example"));
+    assert.isNull(DesktopWindow.readRendererRoute("not a url"));
   });
 
   it("rejects renderer navigations whose origin only serializes as null", () => {
@@ -1158,6 +1211,7 @@ describe("DesktopWindow", () => {
         const desktopWindow = yield* DesktopWindow.DesktopWindow;
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
 
+        fakeWindow.getNormalBounds.mockClear();
         const close = fakeWindow.windowListeners.get("close");
         if (!close) {
           return yield* Effect.die("window close listener was not registered");
@@ -1235,6 +1289,83 @@ describe("DesktopWindow", () => {
           Effect.ensuring(Effect.sync(() => getAllDisplays.mockReset())),
         );
       }),
+  );
+
+  it.effect("titles a window by its saved name over the page title until it is cleared", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+      const mainWindowNameUpdates: Array<string | null> = [];
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        createdWindowOptions,
+        mainWindowNameUpdates,
+        desktopSettings: {
+          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+          mainWindowName: "Left monitor",
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        assert.equal(createdWindowOptions[0]?.title, "Left monitor");
+
+        const pageTitleUpdated = fakeWindow.windowListeners.get("page-title-updated");
+        if (!pageTitleUpdated) {
+          return yield* Effect.die("page-title-updated listener was not registered");
+        }
+        pageTitleUpdated({ preventDefault: vi.fn() }, "Fix login - T3 Code");
+        assert.equal(fakeWindow.setTitle.mock.lastCall?.[0], "Left monitor");
+        assert.equal(yield* desktopWindow.windowName(fakeWindow.window), "Left monitor");
+
+        yield* desktopWindow.setWindowName(fakeWindow.window, "  ");
+        assert.equal(fakeWindow.setTitle.mock.lastCall?.[0], "Fix login - T3 Code");
+        assert.isNull(yield* desktopWindow.windowName(fakeWindow.window));
+
+        yield* desktopWindow.flushMainWindowBounds;
+        assert.deepEqual(mainWindowNameUpdates, [null]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("drops the closed last window's name only where closing it keeps the app open", () =>
+    Effect.gen(function* () {
+      // Off macOS, closing the last window quits, so its name must reopen with it.
+      const rows: ReadonlyArray<readonly [NodeJS.Platform, Array<string | null>]> = [
+        ["darwin", [null]],
+        ["linux", []],
+      ];
+      for (const [platform, expected] of rows) {
+        const fakeWindow = makeFakeBrowserWindow();
+        const mainWindowNameUpdates: Array<string | null> = [];
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          mainWindowNameUpdates,
+          platform,
+          desktopSettings: {
+            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+            mainWindowName: "Left monitor",
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          const close = fakeWindow.windowListeners.get("close");
+          if (!close) {
+            return yield* Effect.die("window close listener was not registered");
+          }
+          close();
+          yield* desktopWindow.flushMainWindowBounds;
+          assert.deepEqual(mainWindowNameUpdates, expected, platform);
+        }).pipe(Effect.provide(layer));
+      }
+    }),
   );
 
   it.effect("preserves unrestorable bounds until the user changes the window", () =>
@@ -1378,11 +1509,13 @@ describe("DesktopWindow", () => {
   );
 
   it.effect.each([
-    { window: "normal", write: "flush" },
-    { window: "normal", write: "debounce" },
-    { window: "maximized", write: "flush" },
-    { window: "maximized", write: "debounce" },
-  ] as const)("persists a $window window change minimized before its $write", (input) =>
+    { window: "normal", write: "flush", moved: true },
+    { window: "normal", write: "debounce", moved: true },
+    { window: "maximized", write: "flush", moved: true },
+    { window: "maximized", write: "debounce", moved: true },
+    // A window minimized before it ever moves must still save its place.
+    { window: "normal", write: "flush", moved: false },
+  ] as const)("persists a $window window minimized before its $write (moved: $moved)", (input) =>
     Effect.gen(function* () {
       const displayOne = { x: 0, y: 0, width: 1920, height: 1080 };
       const displayTwo = { x: 1920, y: 0, width: 1920, height: 1080 };
@@ -1418,8 +1551,10 @@ describe("DesktopWindow", () => {
         if (!move) {
           return yield* Effect.die("window move listener was not registered");
         }
-        move();
-        yield* TestClock.adjust(250);
+        if (input.moved) {
+          move();
+          yield* TestClock.adjust(250);
+        }
         // Minimized windows report stale state: macOS unmaximized at the pre-move frame.
         fakeWindow.isMinimized.mockReturnValue(true);
         fakeWindow.isMaximized.mockReturnValue(false);
@@ -1868,6 +2003,45 @@ describe("DesktopWindow", () => {
           [SNAP_SHOT_EVENT_CHANNEL, { type: "ready", id: captureOne }],
           [SNAP_SHOT_EVENT_CHANNEL, { type: "failed", id: captureTwo }],
         ]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("keeps a capture in the window it started in when another window takes focus", () =>
+    Effect.gen(function* () {
+      const first = makeFakeBrowserWindow(1);
+      const second = makeFakeBrowserWindow(2);
+      const third = makeFakeBrowserWindow(3);
+      const mainWindow = yield* Ref.make(Option.some(first.window));
+      const layer = layerTest({
+        window: first.window,
+        createCount: yield* Ref.make(0),
+        mainWindow,
+        otherWindows: [first.window, second.window, third.window],
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.dispatchSnapShotEvent({ type: "requested", id: captureOne });
+        yield* Ref.set(mainWindow, Option.some(second.window));
+        yield* desktopWindow.dispatchSnapShotEvent({ type: "ready", id: captureOne });
+
+        assert.deepEqual(first.send.mock.calls, [
+          [SNAP_SHOT_EVENT_CHANNEL, { type: "requested", id: captureOne }],
+          [SNAP_SHOT_EVENT_CHANNEL, { type: "ready", id: captureOne }],
+        ]);
+        assert.equal(second.send.mock.calls.length, 0);
+        // Draining the pending list from the newly focused window leaves the capture alone.
+        assert.isFalse(yield* desktopWindow.claimSnapShot(captureOne, { id: 2 }));
+        assert.isTrue(yield* desktopWindow.claimSnapShot(captureOne, { id: 1 }));
+
+        // Once its window closes, the first window to drain it takes it, and only that one.
+        first.isDestroyed.mockReturnValue(true);
+        assert.isTrue(yield* desktopWindow.claimSnapShot(captureOne, { id: 2 }));
+        assert.isFalse(yield* desktopWindow.claimSnapShot(captureOne, { id: 3 }));
+        // A capture left from before a restart has no window yet; it goes to one window too.
+        assert.isTrue(yield* desktopWindow.claimSnapShot(captureTwo, { id: 3 }));
+        assert.isFalse(yield* desktopWindow.claimSnapShot(captureTwo, { id: 2 }));
       }).pipe(Effect.provide(layer));
     }),
   );

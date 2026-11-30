@@ -7,14 +7,14 @@ import {
 
 const packagedPolicy: MainWindowRequestHeaderPolicy = {
   desktopOrigin: "t3code://app",
-  mainWebContentsId: 42,
+  mainWebContentsIds: new Set([42, 43]),
   clerkFrontendApiHostname: "clerk.t3.codes",
   isDevelopment: false,
 };
 
 const devPolicy: MainWindowRequestHeaderPolicy = {
   desktopOrigin: "t3code-dev://app",
-  mainWebContentsId: 42,
+  mainWebContentsIds: new Set([42, 43]),
   clerkFrontendApiHostname: "clerk.t3.codes",
   devServerOrigin: "http://devbox.internal:5733",
   isDevelopment: true,
@@ -48,10 +48,10 @@ describe("RemoteRequestHeaders", () => {
     });
   });
 
-  it("strips lowercase origin headers and allows null frames (WebSocket upgrades and workers)", () => {
+  it("strips lowercase origin headers and allows null frames in any app window (WebSocket upgrades and workers)", () => {
     const headers = stripDesktopOriginHeaders(packagedPolicy, {
       url: "wss://remote.example.com/ws",
-      webContentsId: 42,
+      webContentsId: 43,
       frame: null,
       requestHeaders: {
         origin: "t3code://app",

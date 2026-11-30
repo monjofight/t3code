@@ -53,11 +53,17 @@ describe("desktop SSH onboarding claims", () => {
       expect(yield* Deferred.await(settled)).toBe(false);
 
       yield* Claims.track(renderer, replacementDocument, "new-claim", () => Effect.void);
-      expect(yield* Claims.save(renderer, "new-claim", Effect.succeed(true))).toBe(true);
+      expect(yield* Claims.save(renderer, "new-claim", Effect.succeed("saved" as const))).toBe(
+        "saved",
+      );
     }),
   );
 
-  it.effect.each([true, false])("settles an in-flight write after reload with %s", (stored) =>
+  it.effect.each([
+    ["saved", true],
+    ["unavailable", false],
+    ["stale", false],
+  ] as const)("settles an in-flight %s write after reload", ([stored, retained]) =>
     Effect.gen(function* () {
       const { renderer, reload } = openRenderer();
       const document = Claims.watchDocument(renderer);
@@ -66,7 +72,7 @@ describe("desktop SSH onboarding claims", () => {
         Deferred.succeed(settled, retain).pipe(Effect.asVoid),
       );
       const started = yield* Deferred.make<void>();
-      const result = yield* Deferred.make<boolean>();
+      const result = yield* Deferred.make<typeof stored>();
       const write = yield* Effect.forkChild(
         Claims.save(
           renderer,
@@ -80,7 +86,23 @@ describe("desktop SSH onboarding claims", () => {
       expect(yield* Deferred.isDone(settled)).toBe(false);
       yield* Deferred.succeed(result, stored);
       expect(yield* Fiber.join(write)).toBe(stored);
-      expect(yield* Deferred.await(settled)).toBe(stored);
+      expect(yield* Deferred.await(settled)).toBe(retained);
+    }),
+  );
+
+  it.effect("keeps the claim for a retry when another window saved first", () =>
+    Effect.gen(function* () {
+      const { renderer } = openRenderer();
+      const document = Claims.watchDocument(renderer);
+      const settled = yield* Deferred.make<boolean>();
+      yield* Claims.track(renderer, document, "claim", (retain) =>
+        Deferred.succeed(settled, retain).pipe(Effect.asVoid),
+      );
+
+      expect(yield* Claims.save(renderer, "claim", Effect.succeed("stale" as const))).toBe("stale");
+      expect(yield* Deferred.isDone(settled)).toBe(false);
+      expect(yield* Claims.save(renderer, "claim", Effect.succeed("saved" as const))).toBe("saved");
+      expect(yield* Deferred.await(settled)).toBe(true);
     }),
   );
 });

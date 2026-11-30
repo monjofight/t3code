@@ -15,6 +15,7 @@ import {
   DesktopPreviewSetAudioMutedInputSchema,
   DesktopPreviewSetShownInputSchema,
   DesktopPreviewSetCaptureDrawnInputSchema,
+  DesktopPreviewSetTabVisibleInputSchema,
   DesktopPreviewSetColorSchemeInputSchema,
   DesktopPreviewSetZoomFactorInputSchema,
   BrowserImportResult,
@@ -45,6 +46,7 @@ import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as BrowserImport from "../../preview/BrowserImport/BrowserImport.ts";
 import * as LoopbackTunnel from "../../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../../preview/Manager.ts";
+import * as PreviewTabHosts from "../../preview/TabHosts.ts";
 import { normalizeCaptureFailure } from "../../preview/captureErrors.ts";
 import * as DesktopClientSettings from "../../settings/DesktopClientSettings.ts";
 import { PREVIEW_WEBVIEW_PREFERENCES } from "../../preview/WebviewPreferences.ts";
@@ -56,6 +58,7 @@ export const installPreviewEventForwarding = Effect.fn(
 )(function* () {
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const manager = yield* PreviewManager.PreviewManager;
+  const tabHosts = yield* PreviewTabHosts.PreviewTabHosts;
   yield* manager.subscribeStateChanges((tabId, state) =>
     electronWindow.sendAll(IpcChannels.PREVIEW_STATE_CHANGE_CHANNEL, tabId, state),
   );
@@ -65,8 +68,9 @@ export const installPreviewEventForwarding = Effect.fn(
   yield* manager.subscribePointerEvents((event) =>
     electronWindow.sendAll(IpcChannels.PREVIEW_POINTER_EVENT_CHANNEL, event),
   );
+  // Every window holding the tab would open the link, so only the window running its page gets it.
   yield* manager.subscribeOpenLinks((event) =>
-    electronWindow.sendAll(IpcChannels.PREVIEW_OPEN_LINK_CHANNEL, event),
+    tabHosts.sendToHost(event.tabId, IpcChannels.PREVIEW_OPEN_LINK_CHANNEL, event),
   );
   yield* manager.subscribeFindResults((event) =>
     electronWindow.sendAll(IpcChannels.PREVIEW_FIND_RESULT_CHANNEL, event),
@@ -87,18 +91,24 @@ const setForwardedShortcuts = DesktopIpc.makeIpcMethod({
   }),
 });
 
+// Each window's renderer holds the tabs it mounts; requests without a sender come from tests.
+const NO_SENDER = { id: -1 } as const;
+
 const createTab = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PREVIEW_CREATE_TAB_CHANNEL,
   payload: DesktopPreviewCreateTabInputSchema,
-  result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.preview.createTab")(function* ({
-    tabId,
-    zoomFactor,
-    colorScheme,
-    serverTab,
-  }) {
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.preview.createTab")(function* (
+    { tabId, zoomFactor, colorScheme, serverTab },
+    event,
+  ) {
     const manager = yield* PreviewManager.PreviewManager;
-    yield* manager.createTab(tabId, { zoomFactor, colorScheme, serverTab });
+    const tabHosts = yield* PreviewTabHosts.PreviewTabHosts;
+    return yield* tabHosts.acquire(
+      tabId,
+      event?.sender ?? NO_SENDER,
+      manager.createTab(tabId, { zoomFactor, colorScheme, serverTab }).pipe(Effect.asVoid),
+    );
   }),
 });
 
@@ -106,9 +116,29 @@ const closeTab = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PREVIEW_CLOSE_TAB_CHANNEL,
   payload: DesktopPreviewTabInputSchema,
   result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.preview.closeTab")(function* ({ tabId }) {
-    const manager = yield* PreviewManager.PreviewManager;
-    yield* manager.closeTab(tabId);
+  handler: Effect.fn("desktop.ipc.preview.closeTab")(function* ({ tabId }, event) {
+    const tabHosts = yield* PreviewTabHosts.PreviewTabHosts;
+    yield* tabHosts.release(tabId, event?.sender ?? NO_SENDER);
+  }),
+});
+
+const setTabVisible = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.PREVIEW_SET_TAB_VISIBLE_CHANNEL,
+  payload: DesktopPreviewSetTabVisibleInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.setTabVisible")(function* ({ tabId, visible }, event) {
+    const tabHosts = yield* PreviewTabHosts.PreviewTabHosts;
+    yield* tabHosts.setVisible(tabId, event?.sender ?? NO_SENDER, visible);
+  }),
+});
+
+const claimTab = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLAIM_TAB_CHANNEL,
+  payload: DesktopPreviewTabInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.claimTab")(function* ({ tabId }, event) {
+    const tabHosts = yield* PreviewTabHosts.PreviewTabHosts;
+    yield* tabHosts.claim(tabId, event?.sender ?? NO_SENDER);
   }),
 });
 
@@ -561,6 +591,8 @@ export const methods = [
   updateAnnotationVoice,
   createTab,
   closeTab,
+  setTabVisible,
+  claimTab,
   registerWebview,
   navigate,
   goBack,

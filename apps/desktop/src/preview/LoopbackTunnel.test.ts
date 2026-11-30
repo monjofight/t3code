@@ -97,20 +97,25 @@ const makeTunnel = (
   host?: HostLayer,
 ) =>
   Effect.gen(function* () {
-    const accessRequests = yield* Queue.unbounded<string>();
-    const window = {
-      isDestroyed: () => false,
-      webContents: {
-        send: (_channel: string, request: { readonly requestId: string }) =>
-          Queue.offerUnsafe(accessRequests, request.requestId),
-      },
-    };
+    const accessRequests = yield* Queue.unbounded<{
+      readonly requestId: string;
+      readonly url: string | null | (() => string | null);
+    }>();
+    // The focused window lacks this environment's connection; only the other one has the ticket.
+    const appWindow = (url: string | null | (() => string | null)) =>
+      ({
+        isDestroyed: () => false,
+        webContents: {
+          send: (_channel: string, request: { readonly requestId: string }) =>
+            Queue.offerUnsafe(accessRequests, { requestId: request.requestId, url }),
+        },
+      }) as unknown as Electron.BrowserWindow;
     const services = yield* Layer.build(
       LoopbackTunnel.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ElectronWindow.ElectronWindow, {
-              currentMainOrFirst: Effect.succeedSome(window as unknown as Electron.BrowserWindow),
+              appWindows: Effect.succeed([appWindow(null), appWindow(tunnelUrl)]),
             }),
             host ?? Layer.empty,
             SecureRandom.layerWebCrypto,
@@ -122,11 +127,8 @@ const makeTunnel = (
     );
     const tunnel = Context.get(services, LoopbackTunnel.LoopbackTunnel);
     yield* Queue.take(accessRequests).pipe(
-      Effect.flatMap((requestId) =>
-        tunnel.resolveAccess({
-          requestId,
-          url: typeof tunnelUrl === "function" ? tunnelUrl() : tunnelUrl,
-        }),
+      Effect.flatMap(({ requestId, url }) =>
+        tunnel.resolveAccess({ requestId, url: typeof url === "function" ? url() : url }),
       ),
       Effect.forever,
       Effect.forkScoped,
@@ -628,6 +630,8 @@ it.effect("closes connections beyond a forward's limit without tunnelling them",
           socket.on("error", () => {});
           socket.on("close", () => resolve(true));
           socket.on("data", () => resolve(false));
+          // macOS reports the refused connection as ECONNRESET before "close".
+          socket.on("error", () => {});
           socket.write(Uint8Array.of(2));
         }),
     );

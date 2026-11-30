@@ -351,7 +351,10 @@ const make = Effect.gen(function* () {
   const forwardListeners = new Set<
     (forwards: ReadonlyArray<DesktopPortForward>) => Effect.Effect<void>
   >();
-  const pending = new Map<string, Deferred.Deferred<string | null>>();
+  const pending = new Map<
+    string,
+    { readonly answer: Deferred.Deferred<string | null>; unanswered: number }
+  >();
   const listenerPorts = new Map<string, number>();
   const routed = new WeakSet<Electron.Session>();
   let requestCount = 0;
@@ -361,15 +364,19 @@ const make = Effect.gen(function* () {
   const requestAccess = Effect.fn("LoopbackTunnel.requestAccess")(function* (
     environmentId: string,
   ) {
-    const window = yield* electronWindow.currentMainOrFirst;
-    if (Option.isNone(window) || window.value.isDestroyed()) return null;
+    // Each app window keeps its own connections until it reloads, so every window is asked and
+    // the first ticket wins; the answer is null only once every window has none.
+    const windows = yield* electronWindow.appWindows;
+    if (windows.length === 0) return null;
     const requestId = `preview-tunnel-${requestCount++}`;
     const answer = yield* Deferred.make<string | null>();
-    pending.set(requestId, answer);
-    window.value.webContents.send(PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL, {
-      requestId,
-      environmentId,
-    } as DesktopPreviewTunnelAccessRequest);
+    pending.set(requestId, { answer, unanswered: windows.length });
+    for (const window of windows) {
+      window.webContents.send(PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL, {
+        requestId,
+        environmentId,
+      } as DesktopPreviewTunnelAccessRequest);
+    }
     return yield* Deferred.await(answer).pipe(
       Effect.timeoutOption(ACCESS_TIMEOUT),
       Effect.map(Option.getOrNull),
@@ -691,8 +698,10 @@ const make = Effect.gen(function* () {
   }, routing.withPermits(1));
 
   const resolveAccess: LoopbackTunnel["Service"]["resolveAccess"] = ({ requestId, url }) => {
-    const answer = pending.get(requestId);
-    return answer ? Deferred.succeed(answer, url).pipe(Effect.asVoid) : Effect.void;
+    const request = pending.get(requestId);
+    if (request === undefined) return Effect.void;
+    if (url === null && --request.unanswered > 0) return Effect.void;
+    return Deferred.succeed(request.answer, url).pipe(Effect.asVoid);
   };
 
   return LoopbackTunnel.of({

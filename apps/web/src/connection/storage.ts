@@ -527,11 +527,18 @@ const encodeCatalog = Effect.fn("web.connectionStorage.encodeCatalog")(function*
 
 export interface CatalogBackend {
   readonly read: Effect.Effect<string | null, ConnectionTransientError>;
+  /**
+   * Saves `raw` and returns true, or returns false without saving when the saved catalog is no
+   * longer `previous`, the copy `raw` was made from: another window saved in between.
+   */
   readonly write: (
     raw: string,
+    previous: string | null,
     sshTunnelClaim?: string,
-  ) => Effect.Effect<void, ConnectionTransientError>;
+  ) => Effect.Effect<boolean, ConnectionTransientError>;
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
+  /** Calls back when another window saves this catalog, so cached copies are stale. */
+  readonly onExternalChange?: (listener: () => void) => void;
 }
 
 export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
@@ -542,20 +549,24 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
         try: () => bridge.getConnectionCatalog(),
         catch: (cause) => catalogError("load", cause),
       }),
-      write: (raw, sshTunnelClaim) =>
+      onExternalChange: (listener) => {
+        // The catalog lives as long as the app, so the subscription does too.
+        bridge.onConnectionCatalogChange(listener);
+      },
+      write: (raw, previous, sshTunnelClaim) =>
         Effect.tryPromise({
-          try: () => bridge.setConnectionCatalog(raw, sshTunnelClaim),
+          try: () => bridge.setConnectionCatalog(raw, previous, sshTunnelClaim),
           catch: (cause) => catalogError("save", cause),
         }).pipe(
-          Effect.flatMap((stored) =>
-            stored
-              ? Effect.void
-              : Effect.fail(
+          Effect.flatMap((result) =>
+            result === "unavailable"
+              ? Effect.fail(
                   catalogError(
                     "save",
                     m(msg("Desktop secure storage is unavailable in this system context.")),
                   ),
-                ),
+                )
+              : Effect.succeed(result === "saved"),
           ),
         ),
     };
@@ -565,7 +576,8 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
     read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
       Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
-    write: (raw) => writeDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, raw),
+    write: (raw) =>
+      writeDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, raw).pipe(Effect.as(true)),
     quarantine: (raw) =>
       writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
@@ -579,11 +591,19 @@ interface CatalogStore {
   ) => Effect.Effect<void, ConnectionTransientError>;
 }
 
+const MAX_CATALOG_SAVE_ATTEMPTS = 5;
+
 export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStore")(function* (
   backend: CatalogBackend,
 ) {
-  const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
+  // The catalog and the saved text it came from, which a save must still find to replace it.
+  const state = yield* Ref.make<
+    Option.Option<{ readonly catalog: ConnectionCatalogDocumentType; readonly raw: string | null }>
+  >(Option.none());
   const lock = yield* Semaphore.make(1);
+  // Each update transforms the cached copy; after another window saves, start from its save.
+  const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+  backend.onExternalChange?.(() => runSync(Ref.set(state, Option.none())));
 
   const loadUnlocked = Effect.fn("web.connectionStorage.loadCatalog")(function* () {
     const cached = yield* Ref.get(state);
@@ -591,6 +611,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
       return cached.value;
     }
     const raw = yield* backend.read;
+    let savedRaw = raw;
     let catalog = EMPTY_CONNECTION_CATALOG_DOCUMENT;
     if (raw !== null && raw.trim() !== "") {
       catalog = yield* decodeCatalog(raw).pipe(
@@ -609,30 +630,47 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
               );
             }
             const encoded = yield* encodeCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT);
-            yield* backend.write(encoded).pipe(
+            const saved = yield* backend.write(encoded, raw).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Could not persist the recovered web connection catalog.", {
                   error: cause.message,
-                }),
+                }).pipe(Effect.as(false)),
               ),
             );
+            if (saved) savedRaw = encoded;
             return EMPTY_CONNECTION_CATALOG_DOCUMENT;
           }),
         ),
       );
     }
-    yield* Ref.set(state, Option.some(catalog));
-    return catalog;
+    const loaded = { catalog, raw: savedRaw };
+    yield* Ref.set(state, Option.some(loaded));
+    return loaded;
   });
 
-  const read = lock.withPermits(1)(loadUnlocked());
+  const read = lock.withPermits(1)(loadUnlocked().pipe(Effect.map((loaded) => loaded.catalog)));
   const update: CatalogStore["update"] = Effect.fn("web.connectionStorage.updateCatalog")(
     function* (transform, sshTunnelClaim) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const next = transform(yield* loadUnlocked());
-          yield* backend.write(yield* encodeCatalog(next), sshTunnelClaim);
-          yield* Ref.set(state, Option.some(next));
+          // Another window may save between this window's read and write; then redo the change on
+          // its save rather than write over it.
+          for (let attempt = 1; ; attempt++) {
+            const loaded = yield* loadUnlocked();
+            const next = transform(loaded.catalog);
+            const encoded = yield* encodeCatalog(next);
+            if (yield* backend.write(encoded, loaded.raw, sshTunnelClaim)) {
+              yield* Ref.set(state, Option.some({ catalog: next, raw: encoded }));
+              return;
+            }
+            yield* Ref.set(state, Option.none());
+            if (attempt === MAX_CATALOG_SAVE_ATTEMPTS) {
+              return yield* catalogError(
+                "save",
+                m(msg("Another window kept changing the catalog.")),
+              );
+            }
+          }
         }),
       );
     },

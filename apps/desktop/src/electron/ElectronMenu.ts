@@ -29,6 +29,7 @@ export interface ElectronMenuTemplateInput {
 
 const ElectronMenuOperation = Schema.Literals([
   "set-application-menu",
+  "set-dock-menu",
   "popup-template",
   "show-context-menu",
 ]);
@@ -56,6 +57,10 @@ export class ElectronMenu extends Context.Service<
       template: readonly Electron.MenuItemConstructorOptions[],
     ) => Effect.Effect<void>;
     readonly pasteAndMatchStyle: Effect.Effect<void>;
+    /** The macOS Dock icon's menu; a no-op elsewhere. */
+    readonly setDockMenu: (
+      template: readonly Electron.MenuItemConstructorOptions[],
+    ) => Effect.Effect<void>;
     readonly showContextMenu: (
       input: ElectronMenuContextInput,
     ) => Effect.Effect<Option.Option<string>>;
@@ -228,6 +233,21 @@ export const make = Effect.gen(function* () {
         catch: (cause) =>
           new ElectronMenuOperationError({
             operation: "set-application-menu",
+            platform,
+            windowId: null,
+            itemCount: template.length,
+            cause,
+          }),
+      }).pipe(Effect.orDie);
+    }),
+    setDockMenu: Effect.fn("ElectronMenu.setDockMenu")(function (template) {
+      return Effect.try({
+        try: () => {
+          Electron.app.dock?.setMenu(Electron.Menu.buildFromTemplate([...template]));
+        },
+        catch: (cause) =>
+          new ElectronMenuOperationError({
+            operation: "set-dock-menu",
             platform,
             windowId: null,
             itemCount: template.length,

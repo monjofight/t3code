@@ -11,6 +11,7 @@ import {
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
+import { syncPersistedStoreAcrossWindows } from "./lib/crossWindowStore";
 import { resolveStorage } from "./lib/storage";
 
 export interface ToolCallDiffTarget {
@@ -241,6 +242,8 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
     },
   ),
 );
+
+syncPersistedStoreAcrossWindows(useDiffPanelStore);
 
 interface DiffPanelSessionStoreState {
   collapsedFileKeysByScopeKey: Record<string, ReadonlySet<string>>;

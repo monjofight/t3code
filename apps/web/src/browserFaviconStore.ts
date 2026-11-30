@@ -26,6 +26,7 @@ import {
   readPersistedBrowserFaviconState,
 } from "./browserFaviconLogic";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { syncPersistedStoreAcrossWindows } from "./lib/crossWindowStore";
 import { createMemoryStorage, type StateStorage } from "./lib/storage";
 
 const BROWSER_FAVICON_STORAGE_KEY = "t3code:browser-favicons:v1";
@@ -161,6 +162,8 @@ export const useBrowserFaviconStore = create<BrowserFaviconStoreState>()(
     },
   ),
 );
+
+syncPersistedStoreAcrossWindows(useBrowserFaviconStore);
 
 function mergeBrowserFaviconState(
   persistedState: unknown,

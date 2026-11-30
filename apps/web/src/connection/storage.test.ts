@@ -37,7 +37,7 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       const quarantined: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.succeed("{not-json"),
-        write: (raw) => Effect.sync(() => writes.push(raw)),
+        write: (raw) => Effect.sync(() => writes.push(raw) > 0),
         quarantine: (raw) => Effect.sync(() => quarantined.push(raw)),
       });
 
@@ -56,10 +56,74 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       });
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.fail(failure),
-        write: () => Effect.void,
+        write: () => Effect.succeed(true),
       });
 
       expect(yield* Effect.flip(store.read)).toBe(failure);
+    }),
+  );
+
+  it.effect("starts an update from another window's save instead of its cached copy", () =>
+    Effect.gen(function* () {
+      let stored = encodeCatalog(emptyCatalog);
+      let notifyExternalChange = () => {};
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => stored),
+        write: (raw) =>
+          Effect.sync(() => {
+            stored = raw;
+            return true;
+          }),
+        onExternalChange: (listener) => {
+          notifyExternalChange = listener;
+        },
+      });
+      expect(yield* store.read).toEqual(emptyCatalog);
+
+      // Another window disables an environment and tells this one.
+      stored = encodeCatalog({
+        ...emptyCatalog,
+        disabledEnvironmentIds: [EnvironmentId.make("env-other")],
+      });
+      notifyExternalChange();
+      yield* store.update((document) => ({
+        ...document,
+        disabledEnvironmentIds: [
+          ...document.disabledEnvironmentIds,
+          EnvironmentId.make("env-here"),
+        ],
+      }));
+
+      expect(decodeCatalog(stored).disabledEnvironmentIds).toEqual(["env-other", "env-here"]);
+    }),
+  );
+
+  it.effect("redoes an update when another window saved after this one read", () =>
+    Effect.gen(function* () {
+      // The desktop app saves only while the saved catalog is the copy a change was made from.
+      let stored = encodeCatalog(emptyCatalog);
+      const backend: ConnectionStorage.CatalogBackend = {
+        read: Effect.sync(() => stored),
+        write: (raw, previous) =>
+          Effect.sync(() => {
+            if (previous !== stored) return false;
+            stored = raw;
+            return true;
+          }),
+      };
+      const disable = (id: string) => (document: ConnectionCatalogDocument) => ({
+        ...document,
+        disabledEnvironmentIds: [...document.disabledEnvironmentIds, EnvironmentId.make(id)],
+      });
+      const here = yield* ConnectionStorage.makeCatalogStore(backend);
+      const other = yield* ConnectionStorage.makeCatalogStore(backend);
+      yield* here.read;
+
+      // The other window saves before this window hears about it.
+      yield* other.update(disable("env-other"));
+      yield* here.update(disable("env-here"));
+
+      expect(decodeCatalog(stored).disabledEnvironmentIds).toEqual(["env-other", "env-here"]);
     }),
   );
 });
@@ -89,7 +153,7 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
         fixedHandle({ transaction: () => transaction } as unknown as IDBDatabase),
       );
 
-      const error = yield* backend.write("{}").pipe(Effect.flip);
+      const error = yield* backend.write("{}", null).pipe(Effect.flip);
 
       expect(error.message).toContain("QuotaExceededError");
     }),
@@ -246,7 +310,7 @@ describe("browser GitHub routing permissions", () => {
         read: Effect.succeed(
           encodeCatalog({ ...emptyCatalog, githubRoutingPermissions: oldPermissions }),
         ),
-        write: () => Effect.void,
+        write: () => Effect.succeed(true),
       });
       yield* staleCatalog.read;
       const listening = yield* Deferred.make<void>();

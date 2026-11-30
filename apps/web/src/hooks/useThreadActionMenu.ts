@@ -57,6 +57,7 @@ import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
+import { openThreadInNewWindow } from "~/lib/openAppWindow";
 
 function failureToast(title: string, error: unknown) {
   toastManager.add(
@@ -205,6 +206,9 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "open-in-new-window":
+          openThreadInNewWindow(threadRef);
+          return;
         case "find":
           onFind?.(threadRef);
           return;

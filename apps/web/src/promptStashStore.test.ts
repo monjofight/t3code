@@ -361,6 +361,132 @@ describe("promptStashStore", () => {
       }
     },
   );
+
+  it("follows another tab's changes to entries this tab already loaded", async () => {
+    const sharedStorage = createMemoryStorage();
+    const otherTabSaves = (entries: ReadonlyArray<PromptStashEntry>) => {
+      const newValue = JSON.stringify({ version: 2, state: { entries } });
+      sharedStorage.setItem(PROMPT_STASH_STORAGE_KEY, newValue);
+      window.dispatchEvent(
+        Object.assign(new Event("storage"), { key: PROMPT_STASH_STORAGE_KEY, newValue }),
+      );
+    };
+    const orphan = { ...makeEntry({ id: "orphan" }), pendingImageCount: 1 };
+    sharedStorage.setItem(
+      PROMPT_STASH_STORAGE_KEY,
+      JSON.stringify({ version: 2, state: { entries: [orphan] } }),
+    );
+    vi.stubGlobal("localStorage", sharedStorage);
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    try {
+      const thisTab = await import("./promptStashStore");
+      const settledOrphan = thisTab.usePromptStashStore.getState().entries[0];
+      expect(settledOrphan?.unreadableImageNames).toHaveLength(1);
+
+      otherTabSaves([{ ...makeEntry({ id: "encoding" }), pendingImageCount: 1 }, orphan]);
+      expect(thisTab.usePromptStashStore.getState().entries).toEqual([
+        { ...makeEntry({ id: "encoding" }), pendingImageCount: 1 },
+        settledOrphan,
+      ]);
+
+      const finalized = makeEntry({ id: "encoding", attachmentChars: 4 });
+      otherTabSaves([finalized, orphan]);
+      expect(thisTab.usePromptStashStore.getState().entries).toEqual([finalized, settledOrphan]);
+
+      otherTabSaves([]);
+      expect(thisTab.usePromptStashStore.getState().entries).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it("keeps images this tab is still saving when another tab saves the stash", async () => {
+    const sharedStorage = createMemoryStorage();
+    vi.stubGlobal("localStorage", sharedStorage);
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    try {
+      const thisTab = await import("./promptStashStore");
+      thisTab.usePromptStashStore
+        .getState()
+        .stashEntry({ ...makeEntry({ id: "saving" }), pendingImageCount: 1 });
+
+      const saved = JSON.parse(sharedStorage.getItem(PROMPT_STASH_STORAGE_KEY) as string);
+      const newValue = JSON.stringify({
+        version: 2,
+        state: { entries: [makeEntry({ id: "other-tab" }), ...saved.state.entries] },
+      });
+      sharedStorage.setItem(PROMPT_STASH_STORAGE_KEY, newValue);
+      window.dispatchEvent(
+        Object.assign(new Event("storage"), { key: PROMPT_STASH_STORAGE_KEY, newValue }),
+      );
+
+      expect(thisTab.usePromptStashStore.getState().entries).toMatchObject([
+        { id: "other-tab" },
+        { id: "saving", pendingImageCount: 1 },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it("restores images whose save the storage quota rejected until this tab reloads", async () => {
+    const sharedStorage = createMemoryStorage();
+    let quotaFull = false;
+    vi.stubGlobal("localStorage", {
+      ...sharedStorage,
+      setItem: (name: string, value: string) => {
+        if (quotaFull) throw new Error("QuotaExceededError");
+        sharedStorage.setItem(name, value);
+      },
+    });
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    try {
+      const thisTab = await import("./promptStashStore");
+      const store = thisTab.usePromptStashStore.getState();
+      store.stashEntry({ ...makeEntry({ id: "unsaved-images" }), pendingImageCount: 1 });
+      quotaFull = true;
+      const image = makeEntry({ id: "unsaved-images", attachmentChars: 4 }).attachments;
+      store.finalizeEntryImages("unsaved-images", {
+        attachments: image,
+        droppedImageNames: [],
+        unreadableImageNames: [],
+      });
+
+      expect(store.takeEntry("unsaved-images").entry?.attachments).toEqual(image);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it("forgets a stale entry when restoring or deleting finds it already taken", async () => {
+    const sharedStorage = createMemoryStorage();
+    sharedStorage.setItem(
+      PROMPT_STASH_STORAGE_KEY,
+      JSON.stringify({ version: 2, state: { entries: [makeEntry({ id: "shared" })] } }),
+    );
+    vi.stubGlobal("localStorage", sharedStorage);
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    try {
+      const thisTab = await import("./promptStashStore");
+      sharedStorage.setItem(
+        PROMPT_STASH_STORAGE_KEY,
+        JSON.stringify({ version: 2, state: { entries: [] } }),
+      );
+
+      expect(thisTab.usePromptStashStore.getState().takeEntry("shared").entry).toBeNull();
+      expect(thisTab.usePromptStashStore.getState().entries).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
 });
 
 describe("prompt stash context records", () => {

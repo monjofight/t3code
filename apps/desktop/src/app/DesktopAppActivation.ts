@@ -287,7 +287,11 @@ export class DesktopAppActivation extends Context.Service<
   DesktopAppActivation,
   {
     readonly start: Effect.Effect<void, DesktopAppActivationStartError, Scope.Scope>;
-    readonly setRendererReady: (ready: boolean) => Effect.Effect<void>;
+    /** Each app window reports its own renderer; requests go to the most recently focused one. */
+    readonly setRendererReady: (
+      ready: boolean,
+      sender: { readonly id: number },
+    ) => Effect.Effect<void>;
     readonly complete: (response: DesktopAppActivationResponse) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/app/DesktopAppActivation") {}
@@ -302,6 +306,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const userId = yield* HostProcess.UserId;
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+  const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   const address = resolveDesktopAppControlAddress({
     stateDir: path.resolve(desktopEnvironment.stateDir),
     platform: desktopEnvironment.platform,
@@ -309,8 +314,12 @@ export const make = Effect.gen(function* () {
     userId,
     joinPath: path.join,
   });
-  let registeredWebContents: Electron.WebContents | null = null;
-  let detachRendererListeners: (() => void) | null = null;
+  // Ready renderers by webContents id. Only one request is in flight at a time.
+  const readyRenderers = new Map<
+    number,
+    { readonly webContents: Electron.WebContents; readonly detach: () => void }
+  >();
+  let dispatchedTo: number | null = null;
 
   const broker = new DesktopAppActivationBroker({
     requestTimeoutMs: REQUEST_TIMEOUT_MS,
@@ -323,11 +332,28 @@ export const make = Effect.gen(function* () {
     },
   });
 
-  const clearRegisteredRenderer = () => {
-    detachRendererListeners?.();
-    detachRendererListeners = null;
-    registeredWebContents = null;
-    broker.clearRenderer();
+  const sendToReadyRenderer = (request: DesktopAppActivationRequest) => {
+    const focusOrder = runSync(electronWindow.appWindows);
+    const target =
+      focusOrder
+        .map((window) => readyRenderers.get(window.webContents.id))
+        .find((renderer) => renderer !== undefined) ?? readyRenderers.values().next().value;
+    if (target === undefined) throw new Error("No T3 Code window is ready.");
+    dispatchedTo = target.webContents.id;
+    target.webContents.send(DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL, request);
+  };
+
+  const forgetRenderer = (webContentsId: number) => {
+    const renderer = readyRenderers.get(webContentsId);
+    if (renderer === undefined) return;
+    renderer.detach();
+    readyRenderers.delete(webContentsId);
+    // A request sent to this window cannot finish; fail it, then keep serving from the others.
+    if (readyRenderers.size === 0 || dispatchedTo === webContentsId) {
+      dispatchedTo = null;
+      broker.clearRenderer();
+      if (readyRenderers.size > 0) broker.registerRenderer(sendToReadyRenderer);
+    }
   };
 
   return DesktopAppActivation.of({
@@ -354,38 +380,38 @@ export const make = Effect.gen(function* () {
           Effect.ensuring(Effect.sync(() => broker.close())),
         ),
     ).pipe(Effect.asVoid),
-    setRendererReady: Effect.fn("DesktopAppActivation.setRendererReady")(function* (ready) {
+    setRendererReady: Effect.fn("DesktopAppActivation.setRendererReady")(function* (ready, sender) {
       if (!ready) {
-        clearRegisteredRenderer();
+        forgetRenderer(sender.id);
         return;
       }
-      const main = yield* electronWindow.main;
-      if (Option.isNone(main)) return;
-      const webContents = main.value.webContents;
+      const window = yield* electronWindow.appWindowForSender(sender);
+      if (Option.isNone(window)) return;
+      const webContents = window.value.webContents;
       if (webContents.isDestroyed()) return;
 
-      if (registeredWebContents !== webContents) {
-        clearRegisteredRenderer();
-        registeredWebContents = webContents;
-        const onUnavailable = () => clearRegisteredRenderer();
+      if (!readyRenderers.has(webContents.id)) {
+        const webContentsId = webContents.id;
+        const onUnavailable = () => forgetRenderer(webContentsId);
         const onNavigation = (
           event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
         ) => {
-          if (event.isMainFrame && !event.isSameDocument) clearRegisteredRenderer();
+          if (event.isMainFrame && !event.isSameDocument) forgetRenderer(webContentsId);
         };
         webContents.on("did-start-navigation", onNavigation);
         webContents.on("render-process-gone", onUnavailable);
         webContents.once("destroyed", onUnavailable);
-        detachRendererListeners = () => {
-          webContents.removeListener("did-start-navigation", onNavigation);
-          webContents.removeListener("render-process-gone", onUnavailable);
-          webContents.removeListener("destroyed", onUnavailable);
-        };
+        readyRenderers.set(webContentsId, {
+          webContents,
+          detach: () => {
+            webContents.removeListener("did-start-navigation", onNavigation);
+            webContents.removeListener("render-process-gone", onUnavailable);
+            webContents.removeListener("destroyed", onUnavailable);
+          },
+        });
       }
 
-      broker.registerRenderer((request) => {
-        webContents.send(DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL, request);
-      });
+      broker.registerRenderer(sendToReadyRenderer);
     }),
     // The IPC handler owns the activation-completion span.
     complete: Effect.fnUntraced(function* (response) {

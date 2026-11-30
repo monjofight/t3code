@@ -103,6 +103,17 @@ export const DesktopUpdateStatusSchema = Schema.Literals([
   "downloaded",
   "error",
 ]);
+/**
+ * "stale" when the saved connection catalog is no longer the copy a change was made from, so
+ * the window must redo the change on the current save; "unavailable" when secure storage is.
+ */
+export const DesktopConnectionCatalogSaveResult = Schema.Literals([
+  "saved",
+  "stale",
+  "unavailable",
+]);
+export type DesktopConnectionCatalogSaveResult = typeof DesktopConnectionCatalogSaveResult.Type;
+
 export const DesktopRuntimeArchSchema = Schema.Literals(["arm64", "x64", "other"]);
 export const DesktopThemeSchema = Schema.Literals(["light", "dark", "system"]);
 export const DesktopUpdateChannelSchema = Schema.Literals(["latest", "nightly"]);
@@ -1073,6 +1084,20 @@ export const DesktopPreviewSetCaptureDrawnInputSchema = Schema.Struct({
   drawn: Schema.Boolean,
 });
 
+/** Whether this window's panel shows the tab; the host can move to a window that does. */
+export const DesktopPreviewSetTabVisibleInputSchema = Schema.Struct({
+  tabId: DesktopPreviewTabIdSchema,
+  visible: Schema.Boolean,
+});
+
+/** A renderer route in the same app, such as `/<environment>/<thread>`. */
+export const DesktopOpenWindowInputSchema = Schema.Struct({
+  route: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(2_048), Schema.isPattern(/^\/(?!\/)[^\s\\]*$/)),
+  ),
+});
+export type DesktopOpenWindowInput = typeof DesktopOpenWindowInputSchema.Type;
+
 export const DesktopPreviewAnnotationThemeInputSchema = Schema.Struct({
   theme: DesktopPreviewAnnotationThemeSchema,
 });
@@ -1159,8 +1184,26 @@ export interface DesktopBridge {
   getLocalEnvironmentBearerToken: () => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
+  /** Another window saved client settings; this window should adopt them. */
+  onClientSettingsChange: (listener: (settings: ClientSettings) => void) => () => void;
   getConnectionCatalog: () => Promise<string | null>;
-  setConnectionCatalog: (catalog: string, sshTunnelClaim?: string) => Promise<boolean>;
+  /**
+   * `previous` is the saved catalog this one was made from, as `getConnectionCatalog` read it.
+   * `sshTunnelClaim` keeps an onboarding SSH tunnel open once this save reaches disk.
+   */
+  setConnectionCatalog: (
+    catalog: string,
+    previous: string | null,
+    sshTunnelClaim?: string,
+  ) => Promise<DesktopConnectionCatalogSaveResult>;
+  /** Another window saved the connection catalog; cached copies are stale. */
+  onConnectionCatalogChange: (listener: () => void) => () => void;
+  /** Opens another app window, optionally at a renderer route such as a thread. */
+  openWindow: (input?: DesktopOpenWindowInput) => Promise<void>;
+  /** The name the user gave this window, or null while it is titled after its thread. */
+  getWindowName: () => Promise<string | null>;
+  /** Names this window; null titles it after its thread again. */
+  setWindowName: (name: string | null) => Promise<void>;
   discoverSshHosts: () => Promise<readonly DesktopDiscoveredSshHost[]>;
   resolveSshHost: (alias: string) => Promise<DesktopSshEnvironmentTarget>;
   requestSnapShotPermissions: (includeAccessibility: boolean) => Promise<void>;
@@ -1348,8 +1391,18 @@ export const DesktopPreviewPickElementInputSchema = Schema.Struct({
 
 export interface DesktopPreviewBridge {
   setForwardedShortcuts: (shortcuts: ReadonlyArray<PreviewForwardedShortcut>) => Promise<void>;
-  createTab: (tabId: string, defaults?: DesktopPreviewTabDefaults) => Promise<void>;
+  /**
+   * Holds the tab for this window and creates it on first use. Resolves true when this window
+   * hosts the tab's live page; other holders show a placeholder until `claimTab`.
+   */
+  createTab: (tabId: string, defaults?: DesktopPreviewTabDefaults) => Promise<boolean>;
+  /** Lets go of the tab for this window; it closes once no window holds it. */
   closeTab: (tabId: string) => Promise<void>;
+  /** Reports whether this window's panel shows the tab. */
+  setTabVisible: (tabId: string, visible: boolean) => Promise<void>;
+  /** Moves the tab's live page to this window. */
+  claimTab: (tabId: string) => Promise<void>;
+  onTabHostChange: (listener: (tabId: string, hosted: boolean) => void) => () => void;
   registerWebview: (tabId: string, webContentsId: number) => Promise<void>;
   navigate: (tabId: string, url: string) => Promise<void>;
   goBack: (tabId: string) => Promise<void>;
@@ -1469,5 +1522,7 @@ export interface LocalApi {
   persistence: {
     getClientSettings: () => Promise<ClientSettings | null>;
     setClientSettings: (settings: ClientSettings) => Promise<void>;
+    /** Another window or browser tab saved client settings. */
+    onClientSettingsChange: (listener: (settings: ClientSettings) => void) => () => void;
   };
 }

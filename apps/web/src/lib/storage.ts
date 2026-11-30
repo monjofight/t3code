@@ -42,15 +42,17 @@ export function resolveStorage(storage: Partial<StateStorage> | null | undefined
   return isStateStorage(storage) ? storage : createMemoryStorage();
 }
 
+/** `serialize` returns null to skip a write; the next `setItem` tries again. */
 export function createDeferredStorage<TValue>(
   baseStorage: Partial<StateStorage> | null | undefined,
-  serialize: (value: TValue) => string,
+  serialize: (value: TValue) => string | null,
   debounceMs: number = 300,
 ): DeferredStorage<TValue> {
   const resolvedStorage = resolveStorage(baseStorage);
   const debouncedSetItem = new Debouncer(
     (name: string, value: TValue) => {
-      resolvedStorage.setItem(name, serialize(value));
+      const serialized = serialize(value);
+      if (serialized !== null) resolvedStorage.setItem(name, serialized);
     },
     { wait: debounceMs },
   );

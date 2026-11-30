@@ -38,19 +38,24 @@ type PersistedPromptStashState = typeof PersistedPromptStashState.Type;
 const decodePersistedPromptStashState = Schema.decodeUnknownSync(PersistedPromptStashState);
 
 // Encoders cannot survive reload; clear orphaned counts so entries remain restorable.
-function clearOrphanedPendingImages(entry: PromptStashEntry): PromptStashEntry {
-  if (!entry.pendingImageCount) return entry;
-  return {
-    ...entry,
-    pendingImageCount: 0,
-    unreadableImageNames: [
-      ...(entry.unreadableImageNames ?? []),
-      ...Array.from(
-        { length: entry.pendingImageCount },
-        (_, index) => `image ${index + 1} (not saved before reload)`,
-      ),
-    ],
-  };
+function clearOrphanedPendingImages(
+  entries: ReadonlyArray<PromptStashEntry>,
+): ReadonlyArray<PromptStashEntry> {
+  return entries.map((entry) => {
+    if (!entry.pendingImageCount) return entry;
+    const lostCount = entry.pendingImageCount;
+    return {
+      ...entry,
+      pendingImageCount: 0,
+      unreadableImageNames: [
+        ...(entry.unreadableImageNames ?? []),
+        ...Array.from(
+          { length: lostCount },
+          (_, index) => `image ${index + 1} (not saved before reload)`,
+        ),
+      ],
+    };
+  });
 }
 
 export function partitionStashAttachments(
@@ -85,6 +90,7 @@ function resolveBaseStorage(): { storage: StateStorage; durable: boolean } {
 
 const { storage: baseStashStorage, durable: storageIsDurable } = resolveBaseStorage();
 
+// Entries whose finalized images only this tab holds because the storage write failed.
 const unpersistedFinalizedEntryIds = new Set<string>();
 
 // Clear the composer only after a durable write; debounce cannot confirm durability.
@@ -108,7 +114,7 @@ function persistEntries(entries: ReadonlyArray<PromptStashEntry>): {
   }
 }
 
-function readStoredEntries(): ReadonlyArray<PromptStashEntry> | null {
+function readPersistedEntries(): ReadonlyArray<PromptStashEntry> | null {
   try {
     const raw = baseStashStorage.getItem(PROMPT_STASH_STORAGE_KEY);
     if (typeof raw !== "string" || raw.length === 0) return null;
@@ -121,34 +127,27 @@ function readStoredEntries(): ReadonlyArray<PromptStashEntry> | null {
   }
 }
 
-function readPersistedEntries(): ReadonlyArray<PromptStashEntry> | null {
-  return readStoredEntries()?.map(clearOrphanedPendingImages) ?? null;
-}
-
 /**
- * Starts each write from storage so other tabs' stashes, takes and finalized images survive.
- * Local encoding and failed finalize writes retain ownership while the stored entry exists.
+ * Starts each write from storage so entries other tabs stashed, took or finished are current.
+ * Memory wins only where storage still awaits images this tab already settled: images settled at
+ * load or by a save the quota rejected, which also outlives another tab's later save of it.
+ * Another tab's pending count stays while it encodes.
  */
 function latestEntries(memory: ReadonlyArray<PromptStashEntry>): ReadonlyArray<PromptStashEntry> {
-  const stored = readStoredEntries();
+  const stored = readPersistedEntries();
   if (!stored) return memory;
   const storedIds = new Set(stored.map((entry) => entry.id));
   for (const id of unpersistedFinalizedEntryIds) {
     if (!storedIds.has(id)) unpersistedFinalizedEntryIds.delete(id);
   }
-  const memoryById = new Map(memory.map((entry) => [entry.id, entry]));
-  return stored.map((entry) => {
-    const local = memoryById.get(entry.id);
-    if (
-      local &&
-      (local.pendingImageCount ||
-        entry.pendingImageCount ||
-        unpersistedFinalizedEntryIds.has(entry.id))
-    ) {
-      return local;
-    }
-    return clearOrphanedPendingImages(entry);
-  });
+  const settledHere = new Map(
+    memory.filter((entry) => !entry.pendingImageCount).map((entry) => [entry.id, entry]),
+  );
+  return stored.map((entry) =>
+    entry.pendingImageCount || unpersistedFinalizedEntryIds.has(entry.id)
+      ? (settledHere.get(entry.id) ?? entry)
+      : entry,
+  );
 }
 
 interface PromptStashStoreState {
@@ -194,7 +193,10 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
   takeEntry: (entryId) => {
     const entries = latestEntries(get().entries);
     const entry = entries.find((candidate) => candidate.id === entryId) ?? null;
-    if (!entry) return { entry: null, durable: true };
+    if (!entry) {
+      set(() => ({ entries }));
+      return { entry: null, durable: true };
+    }
     const nextEntries = entries.filter((candidate) => candidate.id !== entryId);
     const { durable } = persistEntries(nextEntries);
     unpersistedFinalizedEntryIds.delete(entryId);
@@ -227,18 +229,22 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
   } catch {}
   const persisted = readPersistedEntries();
   if (persisted) {
-    usePromptStashStore.setState({ entries: persisted });
+    usePromptStashStore.setState({ entries: clearOrphanedPendingImages(persisted) });
   }
   // Storage events fire only for other tabs' writes; a null key means storage was cleared.
   if (storageIsDurable && typeof window !== "undefined") {
     window.addEventListener("storage", (event) => {
       if (event.key !== PROMPT_STASH_STORAGE_KEY && event.key !== null) return;
-      usePromptStashStore.setState((state) => ({ entries: latestEntries(state.entries) }));
+      usePromptStashStore.setState((state) => ({
+        entries: event.key !== null && event.newValue === null ? [] : latestEntries(state.entries),
+      }));
     });
   }
 }
 
 export function writePromptStashStorageForTest(raw: string): void {
   baseStashStorage.setItem(PROMPT_STASH_STORAGE_KEY, raw);
-  usePromptStashStore.setState({ entries: readPersistedEntries() ?? [] });
+  usePromptStashStore.setState({
+    entries: clearOrphanedPendingImages(readPersistedEntries() ?? []),
+  });
 }

@@ -345,7 +345,7 @@ describe("installRelayTelemetryEnabled", () => {
 });
 
 describe("readMedia", () => {
-  it.effect("reads http(s) media only for the main window", () =>
+  it.effect("reads http(s) media only for an app window", () =>
     Effect.gen(function* () {
       const mib = new Uint8Array(1024 * 1024);
       const fetch = vi.fn(async (url: string) => {
@@ -362,13 +362,14 @@ describe("readMedia", () => {
         webContents: { id: 1, session: { fetch } },
       } as unknown as Electron.BrowserWindow;
       const read = (url: string, senderId: number) =>
-        readMedia
-          .handler(url, { sender: { id: senderId } })
-          .pipe(
-            Effect.provide(
-              Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main) }),
-            ),
-          );
+        readMedia.handler(url, { sender: { id: senderId } }).pipe(
+          Effect.provide(
+            Layer.mock(ElectronWindow.ElectronWindow)({
+              appWindowForSender: (sender) =>
+                Effect.succeed(sender.id === 1 ? Option.some(main) : Option.none()),
+            }),
+          ),
+        );
 
       assert.strictEqual(yield* read("https://example.com/a.png", 2), null);
       assert.strictEqual(yield* read("file:///etc/passwd", 1), null);

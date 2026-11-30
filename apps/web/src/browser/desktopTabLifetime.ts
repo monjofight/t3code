@@ -2,6 +2,7 @@ import { previewBridge } from "~/components/preview/previewBridge";
 
 import { browserDefaultTabState, resolveBrowserDefaults } from "./browserDefaults";
 import { stopBrowserRecording } from "./browserRecording";
+import { forgetDesktopTabHost, setDesktopTabHosted } from "./desktopTabHosts";
 
 interface DesktopTabLease {
   references: number;
@@ -51,12 +52,14 @@ export function acquireDesktopTab(
       references: 0,
       closeTimer: null,
       // Include defaults at creation to avoid painting a frame at 100%/system.
-      ready: enqueueDesktopTabOperation(tabId, async () =>
-        previewBridge?.createTab(tabId, {
+      ready: enqueueDesktopTabOperation(tabId, async () => {
+        const hosted = await previewBridge?.createTab(tabId, {
           ...browserDefaultTabState(await resolveBrowserDefaults()),
           ...(serverTab === undefined ? {} : { serverTab }),
-        }),
-      ),
+        });
+        // Another window may already run this tab's page; only the host mounts a webview.
+        setDesktopTabHosted(tabId, hosted !== false);
+      }),
     } satisfies DesktopTabLease);
   if (current.closeTimer !== null) window.clearTimeout(current.closeTimer);
   current.references += 1;
@@ -76,6 +79,7 @@ export function acquireDesktopTab(
         leases.delete(tabId);
         void enqueueDesktopTabOperation(tabId, async () => {
           await stopBrowserRecording(tabId).catch(() => null);
+          forgetDesktopTabHost(tabId);
           await previewBridge?.closeTab(tabId);
         }).catch(() => undefined);
       }, 0);

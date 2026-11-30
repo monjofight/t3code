@@ -14,10 +14,13 @@ import { act, fakeTimers, render } from "../../test/render";
 const mocks = vi.hoisted(() => ({
   getClientSettings: vi.fn<() => Promise<ClientSettings | null>>(),
   setClientSettings: vi.fn<(settings: ClientSettings) => Promise<void>>(),
+  onClientSettingsChange: vi.fn(() => () => {}),
   createTab: vi.fn<DesktopPreviewBridge["createTab"]>(),
   closeTab: vi.fn<DesktopPreviewBridge["closeTab"]>(),
   registerWebview: vi.fn<DesktopPreviewBridge["registerWebview"]>(),
   getPreviewConfig: vi.fn<DesktopPreviewBridge["getPreviewConfig"]>(),
+  setTabVisible: vi.fn<DesktopPreviewBridge["setTabVisible"]>(),
+  claimTab: vi.fn<DesktopPreviewBridge["claimTab"]>(),
 }));
 
 vi.mock(import("~/env"), async (original) => ({ ...(await original()), isElectron: true }));
@@ -44,6 +47,8 @@ vi.mock(import("~/components/preview/previewBridge"), async (original) => ({
     registerWebview: mocks.registerWebview,
     getPreviewConfig: mocks.getPreviewConfig,
     onStateChange: () => () => {},
+    setTabVisible: mocks.setTabVisible,
+    claimTab: mocks.claimTab,
   } as never,
 }));
 
@@ -64,6 +69,7 @@ import {
 } from "~/previewStateStore";
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { acquireBrowserSurface, useBrowserSurfaceStore } from "./browserSurfaceStore";
+import { setDesktopTabHosted } from "./desktopTabHosts";
 import { ElectronBrowserHost } from "./ElectronBrowserHost";
 import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
@@ -101,9 +107,11 @@ function setup(): Disposable {
   __resetClientSettingsPersistenceForTests();
   mocks.getClientSettings.mockReset().mockResolvedValue(DEFAULT_CLIENT_SETTINGS);
   mocks.setClientSettings.mockReset().mockResolvedValue(undefined);
-  mocks.createTab.mockReset().mockResolvedValue(undefined);
+  mocks.createTab.mockReset().mockResolvedValue(true);
   mocks.closeTab.mockReset().mockResolvedValue(undefined);
   mocks.registerWebview.mockReset().mockResolvedValue(undefined);
+  mocks.setTabVisible.mockReset().mockResolvedValue(undefined);
+  mocks.claimTab.mockReset().mockResolvedValue(undefined);
   mocks.getPreviewConfig.mockReset().mockResolvedValue({
     partition: "persist:t3-preview-default",
     webPreferences: "contextIsolation=yes",
@@ -152,6 +160,7 @@ describe("ElectronBrowserHost", () => {
 
     const host = screen.container.querySelector("[data-electron-browser-host]")!;
     const webviews = () => [...host.querySelectorAll("webview")];
+    await vi.waitFor(() => expect(webviews()).toHaveLength(2));
     const before = webviews();
     expect(before.map((node) => node.getAttribute("data-preview-server-tab")).toSorted()).toEqual([
       "tab_7",
@@ -248,5 +257,26 @@ describe("ElectronBrowserHost", () => {
     );
     await expectPageSize(1200, 900);
     miniPlayer.release();
+  });
+
+  it("mounts a tab's page only in the window that hosts it", async () => {
+    using _state = setup();
+    // Another window already runs this tab's page.
+    mocks.createTab.mockResolvedValue(false);
+    reconcilePreviewServerSessions(threadRef, {
+      sessions: [snapshot("tab_9", "2026-01-01T00:00:01.000Z")],
+      serverEpoch: "server-a",
+      revision: 1,
+    });
+    await using screen = await renderHost();
+    const host = screen.container.querySelector("[data-electron-browser-host]")!;
+    await vi.waitFor(() => expect(mocks.createTab).toHaveBeenCalled());
+    expect(host.querySelectorAll("webview")).toHaveLength(0);
+
+    // The desktop app moves the page here, for example after "Show here".
+    await act(() => {
+      setDesktopTabHosted(previewRuntimeTabId(threadRef, "server-a", "tab_9"), true);
+    });
+    await vi.waitFor(() => expect(host.querySelectorAll("webview")).toHaveLength(1));
   });
 });

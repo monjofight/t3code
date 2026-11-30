@@ -207,6 +207,43 @@ describe("ElectronWindow", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("main follows the last focused app window and falls back when it closes", () =>
+    Effect.gen(function* () {
+      const makeAppWindow = (webContentsId: number) => {
+        const listeners = new Map<string, () => void>();
+        const window = {
+          isDestroyed: vi.fn(() => false),
+          webContents: { id: webContentsId, isDestroyed: () => false },
+          on: (event: string, listener: () => void) => void listeners.set(event, listener),
+          once: (event: string, listener: () => void) => void listeners.set(event, listener),
+        };
+        const emit = (event: string) => listeners.get(event)?.();
+        return { window: window as unknown as Electron.BrowserWindow, emit, raw: window };
+      };
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
+      const first = makeAppWindow(1);
+      const second = makeAppWindow(2);
+      yield* electronWindow.setMain(first.window);
+      yield* electronWindow.setMain(second.window);
+
+      const mainAfterOpen = yield* electronWindow.main;
+      assert.isTrue(mainAfterOpen._tag === "Some" && mainAfterOpen.value === second.window);
+
+      first.emit("focus");
+      const mainAfterFocus = yield* electronWindow.main;
+      assert.isTrue(mainAfterFocus._tag === "Some" && mainAfterFocus.value === first.window);
+      const sender = yield* electronWindow.appWindowForSender({ id: 2 });
+      assert.isTrue(sender._tag === "Some" && sender.value === second.window);
+      assert.isTrue((yield* electronWindow.appWindowForSender({ id: 99 }))._tag === "None");
+
+      first.raw.isDestroyed.mockReturnValue(true);
+      first.emit("closed");
+      const mainAfterClose = yield* electronWindow.main;
+      assert.isTrue(mainAfterClose._tag === "Some" && mainAfterClose.value === second.window);
+      assert.deepEqual(yield* electronWindow.appWindows, [second.window]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("never falls back to an auxiliary window as the main window", () =>
     Effect.gen(function* () {
       const electronWindow = yield* ElectronWindow.ElectronWindow;

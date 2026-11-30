@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
@@ -9,9 +10,10 @@ vi.mock("electron", () => ({}));
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopIpc from "./DesktopIpc.ts";
 
-it.effect("answers only the main window's top frame", () =>
+it.effect("answers only app windows' top frames", () =>
   Effect.gen(function* () {
     const mainFrame = {};
+    const backgroundFrame = {};
     const invoke = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
     const sync = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
     const ipc = yield* DesktopIpc.DesktopIpc.pipe(
@@ -24,9 +26,18 @@ it.effect("answers only the main window's top frame", () =>
         }).pipe(
           Layer.provide(
             Layer.mock(ElectronWindow.ElectronWindow, {
-              main: Effect.succeedSome({
-                webContents: { id: 1, mainFrame },
-              } as unknown as Electron.BrowserWindow),
+              appWindowForSender: (sender) =>
+                Effect.succeed(
+                  sender.id === 1
+                    ? Option.some({
+                        webContents: { id: 1, mainFrame },
+                      } as unknown as Electron.BrowserWindow)
+                    : sender.id === 3
+                      ? Option.some({
+                          webContents: { id: 3, mainFrame: backgroundFrame },
+                        } as unknown as Electron.BrowserWindow)
+                      : Option.none(),
+                ),
             }),
           ),
         ),
@@ -45,6 +56,7 @@ it.effect("answers only the main window's top frame", () =>
     const senders = {
       app: { sender: { id: 1 }, senderFrame: mainFrame },
       appSubframe: { sender: { id: 1 }, senderFrame: {} },
+      backgroundApp: { sender: { id: 3 }, senderFrame: backgroundFrame },
       previewGuest: { sender: { id: 2 }, senderFrame: {} },
     };
     const results: Record<string, unknown> = {};
@@ -61,6 +73,7 @@ it.effect("answers only the main window's top frame", () =>
     assert.deepEqual(results, {
       app: ["secret", "secret"],
       appSubframe: ["rejected", undefined],
+      backgroundApp: ["secret", "secret"],
       previewGuest: ["rejected", undefined],
     });
   }),

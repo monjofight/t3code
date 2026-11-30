@@ -1,3 +1,4 @@
+import type { DesktopConnectionCatalogSaveResult } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
@@ -63,18 +64,27 @@ export const finish = Effect.fn("desktop.sshOnboarding.finish")(function* (
 export const save = Effect.fn("desktop.sshOnboarding.save")(function* <E, R>(
   renderer: Renderer,
   token: string,
-  write: Effect.Effect<boolean, E, R>,
+  write: Effect.Effect<DesktopConnectionCatalogSaveResult, E, R>,
 ) {
   const document = documents.get(renderer);
   const claim = document?.get(token);
-  if (claim === undefined || claim.saving) return false;
+  if (claim === undefined || claim.saving) return "unavailable" as const;
   // A detached document cannot tell whether its write reached disk.
   claim.saving = true;
   return yield* write.pipe(
     Effect.onExit((exit) =>
       Effect.gen(function* () {
+        // Another window saved first and nothing was written; the renderer retries with this claim.
+        if (
+          Exit.isSuccess(exit) &&
+          exit.value === "stale" &&
+          documents.get(renderer) === document
+        ) {
+          claim.saving = false;
+          return;
+        }
         document?.delete(token);
-        yield* claim.finish(Exit.isSuccess(exit) && exit.value);
+        yield* claim.finish(Exit.isSuccess(exit) && exit.value === "saved");
       }),
     ),
     Effect.uninterruptible,

@@ -2,6 +2,8 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import type * as Electron from "electron";
 
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
@@ -12,6 +14,17 @@ import {
   applySnapShotConfig,
   snapShotRelativeFrame,
 } from "./snapShot.ts";
+
+/** One app window whose renderer is `webContentsId`; any other sender is not an app window. */
+const layerAppWindowWithSender = (webContentsId: number) =>
+  Layer.succeed(ElectronWindow.ElectronWindow, {
+    appWindowForSender: (sender: { readonly id: number }) =>
+      Effect.succeed(
+        sender.id === webContentsId
+          ? Option.some({ webContents: { id: webContentsId } } as unknown as Electron.BrowserWindow)
+          : Option.none(),
+      ),
+  } as unknown as ElectronWindow.ElectronWindow["Service"]);
 
 describe("window capture IPC", () => {
   const configPreview = {
@@ -43,9 +56,7 @@ describe("window capture IPC", () => {
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          Layer.succeed(ElectronWindow.ElectronWindow, {
-            main: Effect.succeedSome({ webContents: { id: 7 } }),
-          } as ElectronWindow.ElectronWindow["Service"]),
+          layerAppWindowWithSender(7),
           Layer.succeed(DesktopSnapShot.DesktopSnapShot, {
             previewConfig: () =>
               Effect.sync(() => {
@@ -67,7 +78,7 @@ describe("window capture IPC", () => {
     );
   });
 
-  it.effect("allows capture setup only from the trusted main renderer", () => {
+  it.effect("allows capture setup only from an app window renderer", () => {
     const actions: string[] = [];
     return Effect.gen(function* () {
       yield* setupSnapShot.handler("install-extension", { sender: { id: 7 } });
@@ -80,9 +91,7 @@ describe("window capture IPC", () => {
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          Layer.succeed(ElectronWindow.ElectronWindow, {
-            main: Effect.succeedSome({ webContents: { id: 7 } }),
-          } as ElectronWindow.ElectronWindow["Service"]),
+          layerAppWindowWithSender(7),
           Layer.succeed(DesktopSnapShot.DesktopSnapShot, {
             setup: (action: string) =>
               Effect.sync(() => {

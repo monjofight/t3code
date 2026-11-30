@@ -19,6 +19,8 @@ import {
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { openAppWindow, openThreadInNewWindow } from "../lib/openAppWindow";
+import { canRenameWindow, openRenameWindowDialog } from "../components/desktop/RenameWindowDialog";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -138,6 +140,21 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
 
   return registerCommands(
     {
+      "window.new": (event) => {
+        claim(event);
+        openAppWindow();
+      },
+      "window.rename": (event) => {
+        if (!canRenameWindow()) return;
+        claim(event);
+        openRenameWindowDialog();
+      },
+      "thread.openInNewWindow": (event) => {
+        const threadRef = readRouteThreadRef();
+        if (threadRef === null) return;
+        claim(event);
+        openThreadInNewWindow(threadRef);
+      },
       "chat.newLocal": startNewLocal,
       "chat.newWithoutProject": (event) => {
         const { activeThread, activeDraftThread } = readThreadContext();

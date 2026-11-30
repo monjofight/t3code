@@ -16,25 +16,24 @@ export function readBrowserClientSettings(): ClientSettings | null {
   return getLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, ClientSettingsSchema);
 }
 
+/** Another browser tab of this app saved client settings. */
+export function subscribeBrowserClientSettings(
+  listener: (settings: ClientSettings) => void,
+): () => void {
+  if (!hasWindow()) return () => {};
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== CLIENT_SETTINGS_STORAGE_KEY) return;
+    const settings = readBrowserClientSettings();
+    if (settings !== null) listener(settings);
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 export function writeBrowserClientSettings(settings: ClientSettings): void {
   if (!hasWindow()) {
     return;
   }
 
   setLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, settings, ClientSettingsSchema);
-}
-
-/** Storage events fire only for other tabs' writes; a null key means storage was cleared. */
-export function subscribeBrowserClientSettingsWrites(onChange: () => void): () => void {
-  if (!hasWindow()) {
-    return () => undefined;
-  }
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key === CLIENT_SETTINGS_STORAGE_KEY || event.key === null) {
-      onChange();
-    }
-  };
-  const target = window;
-  target.addEventListener("storage", handleStorage);
-  return () => target.removeEventListener("storage", handleStorage);
 }

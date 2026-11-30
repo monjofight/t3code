@@ -166,6 +166,15 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
   setClientSettings: (settings) =>
     ipcRenderer.invoke(IpcChannels.SET_CLIENT_SETTINGS_CHANNEL, settings),
+  onClientSettingsChange: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, settings: unknown) => {
+      if (typeof settings !== "object" || settings === null) return;
+      listener(settings as Parameters<typeof listener>[0]);
+    };
+    ipcRenderer.on(IpcChannels.CLIENT_SETTINGS_CHANGED_CHANNEL, wrappedListener);
+    return () =>
+      ipcRenderer.removeListener(IpcChannels.CLIENT_SETTINGS_CHANGED_CHANNEL, wrappedListener);
+  },
   requestSnapShotPermissions: (includeAccessibility) =>
     ipcRenderer.invoke(IpcChannels.REQUEST_SNAP_SHOT_PERMISSIONS_CHANNEL, includeAccessibility),
   getSnapShotState: () => ipcRenderer.invoke(IpcChannels.GET_SNAP_SHOT_STATE_CHANNEL),
@@ -185,11 +194,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.DISMISS_SNAP_SHOT_ANIMATION_CHANNEL, id),
   acknowledgeSnapShot: (id) => ipcRenderer.invoke(IpcChannels.ACKNOWLEDGE_SNAP_SHOT_CHANNEL, id),
   getConnectionCatalog: () => ipcRenderer.invoke(IpcChannels.GET_CONNECTION_CATALOG_CHANNEL),
-  setConnectionCatalog: (catalog, sshTunnelClaim) =>
+  setConnectionCatalog: (catalog, previous, sshTunnelClaim) =>
     ipcRenderer.invoke(
       IpcChannels.SET_CONNECTION_CATALOG_CHANNEL,
-      sshTunnelClaim === undefined ? catalog : { catalog, sshTunnelClaim },
+      sshTunnelClaim === undefined ? { catalog, previous } : { catalog, previous, sshTunnelClaim },
     ),
+  onConnectionCatalogChange: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(IpcChannels.CONNECTION_CATALOG_CHANGED_CHANNEL, handler);
+    return () =>
+      ipcRenderer.removeListener(IpcChannels.CONNECTION_CATALOG_CHANGED_CHANNEL, handler);
+  },
+  openWindow: (input) => ipcRenderer.invoke(IpcChannels.OPEN_WINDOW_CHANNEL, input ?? {}),
+  getWindowName: () => ipcRenderer.invoke(IpcChannels.GET_WINDOW_NAME_CHANNEL),
+  setWindowName: (name) => ipcRenderer.invoke(IpcChannels.SET_WINDOW_NAME_CHANNEL, name),
   discoverSshHosts: () => ipcRenderer.invoke(IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL),
   resolveSshHost: (alias) => ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_HOST_CHANNEL, alias),
   ensureSshEnvironment: async (target, options) =>
@@ -404,6 +422,22 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         colorScheme: defaults?.colorScheme,
       }),
     closeTab: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLOSE_TAB_CHANNEL, { tabId }),
+    setTabVisible: (tabId, visible) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_SET_TAB_VISIBLE_CHANNEL, { tabId, visible }),
+    claimTab: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLAIM_TAB_CHANNEL, { tabId }),
+    onTabHostChange: (listener) => {
+      const wrappedListener = (
+        _event: Electron.IpcRendererEvent,
+        tabId: unknown,
+        hosted: unknown,
+      ) => {
+        if (typeof tabId !== "string" || typeof hosted !== "boolean") return;
+        listener(tabId, hosted);
+      };
+      ipcRenderer.on(IpcChannels.PREVIEW_TAB_HOST_CHANNEL, wrappedListener);
+      return () =>
+        ipcRenderer.removeListener(IpcChannels.PREVIEW_TAB_HOST_CHANNEL, wrappedListener);
+    },
     registerWebview: (tabId, webContentsId) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_REGISTER_WEBVIEW_CHANNEL, { tabId, webContentsId }),
     navigate: (tabId, url) =>

@@ -618,7 +618,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   let forwardedShortcuts: ReadonlyArray<PreviewForwardedShortcut> = [];
   const annotationThemeRef = yield* Ref.make(DEFAULT_ANNOTATION_THEME);
   const annotationSendEnabled = new Map<string, boolean>();
-  const mainWindowRef = yield* Ref.make<Option.Option<BrowserWindow>>(Option.none());
+  // Every app window can host preview webviews; each tab lives in one of them at a time.
+  const appWindows = new Set<BrowserWindow>();
   const tabsRef = yield* SynchronizedRef.make<ReadonlyMap<string, PreviewTabState>>(new Map());
   const attachedRef = yield* Ref.make<ReadonlyMap<number, ManagedListeners>>(new Map());
   const listenersRef = yield* Ref.make<ReadonlySet<Listener>>(new Set());
@@ -645,8 +646,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   let pendingRecording: PendingRecording | null = null;
   const displayMediaHandlerSessions = new WeakSet<Session>();
   let frameCaptureWindowOpen = true;
-  let currentMainWindow: BrowserWindow | undefined;
-  let mainWindowCleanupFiber: Fiber.Fiber<void, never> | undefined;
+  let lastWindowCleanupFiber: Fiber.Fiber<void, never> | undefined;
   const tabLifecycleLocks = new Map<
     string,
     { readonly semaphore: Semaphore.Semaphore; users: number }
@@ -654,6 +654,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const tabLifecycleGenerations = new Map<string, number>();
   // A guest can fail its first load before registerWebview installs its tab listeners.
   const guestLoadFailures = new Map<number, PreviewAutomationLoadError>();
+  const latestNavigations = new Map<string, symbol>();
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -744,9 +745,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
   const setFrameCaptureBackgroundThrottling = Effect.fnUntraced(function* (enabled: boolean) {
-    const mainWindow = yield* Ref.get(mainWindowRef);
-    if (Option.isNone(mainWindow)) return;
-    yield* setWindowBackgroundThrottling(mainWindow.value, enabled);
+    // Captured guests may live in any app window, so none of them may throttle while capturing.
+    for (const window of appWindows) {
+      yield* setWindowBackgroundThrottling(window, enabled);
+    }
   });
   const setFrameCaptureWebContentsBackgroundThrottling = Effect.fnUntraced(function* (
     wc: Electron.WebContents,
@@ -1770,28 +1772,25 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     yield* install().pipe(Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
   });
 
-  const setMainWindow = Effect.fn("PreviewManager.setMainWindow")(function* (
-    window: BrowserWindow,
-  ) {
-    if (mainWindowCleanupFiber) {
-      yield* Fiber.join(mainWindowCleanupFiber);
-      mainWindowCleanupFiber = undefined;
+  const addAppWindow = Effect.fn("PreviewManager.addAppWindow")(function* (window: BrowserWindow) {
+    if (lastWindowCleanupFiber) {
+      yield* Fiber.join(lastWindowCleanupFiber);
+      lastWindowCleanupFiber = undefined;
     }
     yield* SynchronizedRef.modifyEffect(frameCaptureSessionsRef, (sessions) =>
       Effect.gen(function* () {
-        // Cleanup or lock acquisition can outlive the replacement window.
+        // Cleanup or lock acquisition can outlive the new window.
         if (window.isDestroyed()) return [undefined, sessions] as const;
         if (sessions.size > 0) {
           yield* setWindowBackgroundThrottling(window, false);
         }
-        yield* Ref.set(mainWindowRef, Option.some(window));
-        currentMainWindow = window;
+        appWindows.add(window);
         frameCaptureWindowOpen = true;
         window.once("closed", () => {
-          if (currentMainWindow !== window) return;
-          currentMainWindow = undefined;
+          // Other windows take over this one's tabs; only the last window ends captures.
+          if (!appWindows.delete(window) || appWindows.size > 0) return;
           frameCaptureWindowOpen = false;
-          mainWindowCleanupFiber = runFork(
+          lastWindowCleanupFiber = runFork(
             Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
               concurrency: "unbounded",
               discard: true,
@@ -1861,6 +1860,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     if (!(yield* SynchronizedRef.get(tabsRef)).has(tabId)) return;
     clearPendingRecording(tabId);
     annotationSendEnabled.delete(tabId);
+    latestNavigations.delete(tabId);
     yield* Effect.all(
       [
         cancelPickElement(tabId),
@@ -1949,12 +1949,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       return yield* new PreviewTabNotFoundError({ tabId });
     }
     const wc = webContents.fromId(webContentsId);
-    const mainWindow = yield* Ref.get(mainWindowRef);
     if (
       !wc ||
       wc.isDestroyed() ||
       wc.getType() !== "webview" ||
-      (Option.isSome(mainWindow) && wc.hostWebContents !== mainWindow.value.webContents)
+      (appWindows.size > 0 &&
+        ![...appWindows].some(
+          (window) => !window.isDestroyed() && wc.hostWebContents === window.webContents,
+        ))
     ) {
       return yield* new PreviewWebContentsNotFoundError({ tabId, webContentsId });
     }
@@ -2201,10 +2203,70 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     });
   });
 
+  // The old page's own load events may have replaced the Loading state with its last URL.
+  const handOffMovedLoad = Effect.fn("PreviewManager.handOffMovedLoad")(function* (
+    tabId: string,
+    url: string,
+    navigation: symbol,
+    destroyedWebContentsId: number,
+  ) {
+    yield* withTabLifecycleLock(
+      tabId,
+      Effect.gen(function* () {
+        if (latestNavigations.get(tabId) !== navigation) return;
+        const updatedAt = yield* currentIso;
+        const handoff = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
+          const current = tabs.get(tabId);
+          if (!current) {
+            return [
+              Option.none<{
+                readonly state: PreviewTabState;
+                readonly loadInto: Electron.WebContents | undefined;
+              }>(),
+              tabs,
+            ] as const;
+          }
+          // Without a new webview yet, registering one loads the pending URL.
+          const candidate =
+            current.webContentsId === null || current.webContentsId === destroyedWebContentsId
+              ? undefined
+              : webContents.fromId(current.webContentsId);
+          const replacement = candidate && !candidate.isDestroyed() ? candidate : undefined;
+          // A new webview that already reached the URL reports its own load events.
+          const reached = replacement !== undefined && replacement.getURL() === url;
+          const title = current.navStatus.kind === "Idle" ? "" : current.navStatus.title;
+          const next: PreviewTabState = {
+            ...current,
+            navStatus: reached ? computeNavStatus(replacement) : { kind: "Loading", url, title },
+            updatedAt,
+          };
+          return [
+            Option.some({ state: next, loadInto: reached ? undefined : replacement }),
+            replaceMap(tabs, (copy) => {
+              copy.set(tabId, next);
+            }),
+          ] as const;
+        });
+        if (Option.isNone(handoff)) return;
+        yield* emitIfCurrent(tabId, handoff.value.state);
+        const { loadInto } = handoff.value;
+        if (!loadInto) return;
+        runFork(
+          attemptPromise(
+            { operation: "navigate.loadMovedUrl", tabId, webContentsId: loadInto.id },
+            () => loadInto.loadURL(url),
+          ).pipe(Effect.ignore),
+        );
+      }),
+    );
+  });
+
   const navigate = Effect.fn("PreviewManager.navigate")(function* (tabId: string, rawUrl: string) {
     const url = yield* attempt({ operation: "navigate.normalizeUrl", tabId }, () =>
       normalizePreviewUrl(rawUrl),
     );
+    const navigation = Symbol();
+    latestNavigations.set(tabId, navigation);
     const updatedAt = yield* currentIso;
     const pending = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
@@ -2247,29 +2309,49 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       return;
     }
     yield* leaveBusyPage(wc);
+    // The probe can wait, and a page that moved to another window meanwhile is already destroyed.
+    if (wc.isDestroyed()) {
+      return yield* handOffMovedLoad(tabId, url, navigation, webContentsId);
+    }
     if (wc.getURL() === url) {
       yield* attempt({ operation: "navigate.reload", tabId, webContentsId: wc.id }, () =>
         wc.reload(),
       );
       return;
     }
+    // A page that moves to another window is destroyed mid-load, and Electron then fails the load
+    // with ERR_FAILED. The load moves with it to the window's new webview.
+    let destroyedDuringLoad = false;
+    const markDestroyed = () => {
+      destroyedDuringLoad = true;
+    };
     let unloadPrevented = false;
     const onPreventUnload = () => {
       unloadPrevented = true;
     };
+    wc.on("destroyed", markDestroyed);
     yield* attemptPromise({ operation: "navigate.loadURL", tabId, webContentsId: wc.id }, () => {
       wc.on("will-prevent-unload", onPreventUnload);
       return wc.loadURL(url);
     }).pipe(
-      // Blocked unloads and superseding navigations both reject with ERR_ABORTED.
-      Effect.catchIf(
-        (error) =>
+      Effect.catch((error) => {
+        if (destroyedDuringLoad) return handOffMovedLoad(tabId, url, navigation, wc.id);
+        // Blocked unloads and superseding navigations both reject with ERR_ABORTED.
+        if (
           !unloadPrevented &&
           Predicate.hasProperty(error.cause, "errno") &&
-          error.cause.errno === -3,
-        () => Effect.void,
+          error.cause.errno === -3
+        ) {
+          return Effect.void;
+        }
+        return Effect.fail(error);
+      }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          wc.off("destroyed", markDestroyed);
+          wc.off("will-prevent-unload", onPreventUnload);
+        }),
       ),
-      Effect.ensuring(Effect.sync(() => wc.off("will-prevent-unload", onPreventUnload))),
     );
   });
 
@@ -2516,18 +2598,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           const decoded = decodeAnnotationVoiceEvent(value);
           if (settled || !voice || Option.isNone(decoded)) return;
           if (decoded.value.sessionId !== voice.sessionId) return;
+          // The app window hosting this guest owns the annotation overlay.
+          const host = wc.hostWebContents;
+          if (!host || host.isDestroyed()) return;
           runFork(
-            Effect.gen(function* () {
-              const window = yield* Ref.get(mainWindowRef);
-              if (Option.isNone(window) || window.value.isDestroyed()) return;
-              yield* attempt({ operation: "annotationVoice.forward", tabId }, () =>
-                window.value.webContents.send(
-                  PREVIEW_ANNOTATION_VOICE_EVENT_CHANNEL,
-                  tabId,
-                  decoded.value,
-                ),
-              ).pipe(Effect.ignore);
-            }),
+            attempt({ operation: "annotationVoice.forward", tabId }, () =>
+              host.send(PREVIEW_ANNOTATION_VOICE_EVENT_CHANNEL, tabId, decoded.value),
+            ).pipe(Effect.ignore),
           );
         };
         const onDestroyed = () => settle(null);
@@ -3890,7 +3967,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     setShown,
     setCaptureDrawn,
     setColorScheme,
-    setMainWindow,
+    addAppWindow,
     setForwardedShortcuts: (shortcuts: ReadonlyArray<PreviewForwardedShortcut>) =>
       Effect.sync(() => {
         forwardedShortcuts = shortcuts;
@@ -4076,7 +4153,8 @@ export type PreviewManagerError = typeof PreviewManagerError.Type;
 export class PreviewManager extends Context.Service<
   PreviewManager,
   {
-    readonly setMainWindow: (window: BrowserWindow) => Effect.Effect<void, PreviewManagerError>;
+    /** Lets this app window host preview webviews until it closes. */
+    readonly addAppWindow: (window: BrowserWindow) => Effect.Effect<void, PreviewManagerError>;
     readonly setForwardedShortcuts: (
       shortcuts: ReadonlyArray<PreviewForwardedShortcut>,
     ) => Effect.Effect<void>;
@@ -4253,7 +4331,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   );
 
   return PreviewManager.of({
-    setMainWindow: operations.setMainWindow,
+    addAppWindow: operations.addAppWindow,
     setForwardedShortcuts: operations.setForwardedShortcuts,
     getBrowserSession: Effect.fn("PreviewManager.getBrowserSession")(
       function* (scope, persistent, namespace) {

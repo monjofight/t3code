@@ -27,6 +27,22 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  mainWindowName: Schema.optionalKey(Schema.String),
+  additionalWindows: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        bounds: Schema.Struct({
+          x: Schema.Number,
+          y: Schema.Number,
+          width: Schema.Number,
+          height: Schema.Number,
+        }),
+        maximized: Schema.optionalKey(Schema.Boolean),
+        route: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        name: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -227,6 +243,8 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: { x: 120, y: 80, width: 1280, height: 900 },
           mainWindowMaximized: false,
+          mainWindowName: null,
+          additionalWindows: [],
           serverExposureMode: "network-accessible",
           tailscaleServeEnabled: true,
           tailscaleServePort: 8443,
@@ -282,6 +300,37 @@ describe("DesktopSettings", () => {
           assert.isFalse(loaded.mainWindowMaximized);
           assert.equal(loaded.serverExposureMode, "network-accessible");
         }
+
+        yield* writeSettingsPatch({
+          additionalWindows: [
+            { bounds: { x: 0, y: 0, width: 399, height: 360 }, route: "/env/thread" },
+            { bounds: { x: 40, y: 40, width: 900, height: 700 }, route: "//evil.example/path" },
+            {
+              bounds: { x: 80, y: 80, width: 900, height: 700 },
+              maximized: true,
+              route: "/a/b",
+              name: "  Review  ",
+            },
+          ],
+          mainWindowName: "   ",
+        });
+        const loaded = yield* settings.load;
+        // Unusable bounds drop the window; an unsafe route opens the start page instead.
+        assert.deepEqual(loaded.additionalWindows, [
+          {
+            bounds: { x: 40, y: 40, width: 900, height: 700 },
+            maximized: false,
+            route: null,
+            name: null,
+          },
+          {
+            bounds: { x: 80, y: 80, width: 900, height: 700 },
+            maximized: true,
+            route: "/a/b",
+            name: "Review",
+          },
+        ]);
+        assert.isNull(loaded.mainWindowName);
       }),
     ),
   );
@@ -294,6 +343,21 @@ describe("DesktopSettings", () => {
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
 
         yield* settings.setMainWindowBounds({ x: -1200, y: 40, width: 400, height: 360 }, true);
+        yield* settings.setMainWindowName("Left monitor");
+        yield* settings.setAdditionalWindows([
+          {
+            bounds: { x: 10, y: 20, width: 900, height: 700 },
+            maximized: false,
+            route: "/e/t",
+            name: "Review",
+          },
+          {
+            bounds: { x: 30, y: 40, width: 900, height: 700 },
+            maximized: true,
+            route: null,
+            name: null,
+          },
+        ]);
         yield* settings.setServerExposureMode("network-accessible");
 
         const persisted = yield* decodeDesktopSettingsPatch(
@@ -302,6 +366,11 @@ describe("DesktopSettings", () => {
         assert.deepEqual(persisted, {
           mainWindowBounds: { x: -1200, y: 40, width: 400, height: 360 },
           mainWindowMaximized: true,
+          mainWindowName: "Left monitor",
+          additionalWindows: [
+            { bounds: { x: 10, y: 20, width: 900, height: 700 }, route: "/e/t", name: "Review" },
+            { bounds: { x: 30, y: 40, width: 900, height: 700 }, maximized: true },
+          ],
           serverExposureMode: "network-accessible",
         } satisfies typeof DesktopSettingsPatch.Type);
 
@@ -311,6 +380,8 @@ describe("DesktopSettings", () => {
         }).pipe(Effect.provide(DesktopAppSettings.layer));
         assert.deepEqual(restored.mainWindowBounds, persisted.mainWindowBounds);
         assert.isTrue(restored.mainWindowMaximized);
+        assert.equal(restored.mainWindowName, "Left monitor");
+        assert.equal(restored.additionalWindows[0]?.name, "Review");
       }),
     ),
   );
@@ -380,6 +451,8 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          mainWindowName: null,
+          additionalWindows: [],
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -409,6 +482,8 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          mainWindowName: null,
+          additionalWindows: [],
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,

@@ -32,7 +32,6 @@ import {
   supportsSharedSettingsSync,
 } from "@t3tools/client-runtime/state/shared-settings";
 import { ensureLocalApi } from "~/localApi";
-import { subscribeBrowserClientSettingsWrites } from "~/clientPersistenceStorage";
 import {
   getThemeDefinition,
   getThemePreviewSidebarArtwork,
@@ -79,7 +78,20 @@ let clientSettingsHydrationPromise: Promise<void> | null = null;
 let clientSettingsHydrationGeneration = 0;
 let clientSettingsPersistenceQueue: Promise<void> = Promise.resolve();
 let deferredClientSettingsPatchCount = 0;
-let unsubscribeOtherTabClientSettings: (() => void) | null = null;
+let pendingClientSettingsWriteCount = 0;
+let stopFollowingOtherWindows: (() => void) | null = null;
+
+/**
+ * Other windows save client settings too. Adopt their saves unless this window is writing; then
+ * this window's save lands last, and the other windows adopt it in turn.
+ */
+function followClientSettingsFromOtherWindows(): void {
+  if (stopFollowingOtherWindows !== null) return;
+  stopFollowingOtherWindows = ensureLocalApi().persistence.onClientSettingsChange((settings) => {
+    if (deferredClientSettingsPatchCount > 0 || pendingClientSettingsWriteCount > 0) return;
+    replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...settings });
+  });
+}
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -157,9 +169,7 @@ async function hydrateClientSettings(): Promise<void> {
       if (persistedSettings) {
         replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
       }
-      unsubscribeOtherTabClientSettings ??= subscribeBrowserClientSettingsWrites(
-        refreshClientSettingsFromOtherTab,
-      );
+      followClientSettingsFromOtherWindows();
       setClientSettingsHydrationStatus("ready");
     } catch (error) {
       if (hydrationGeneration === clientSettingsHydrationGeneration) {
@@ -183,25 +193,14 @@ async function hydrateClientSettings(): Promise<void> {
   return clientSettingsHydrationPromise;
 }
 
-function refreshClientSettingsFromOtherTab(): void {
-  void enqueueClientSettingsPersistence(async () => {
-    const persistedSettings = await ensureLocalApi().persistence.getClientSettings();
-    if (persistedSettings) {
-      replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
-    }
-  }).catch((error) => {
-    console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} refresh failed`, {
-      operation: "refresh",
-      ...safeErrorLogAttributes(error),
-    });
-  });
-}
-
 const defaultClientSettingsPersistence = (settings: ClientSettings): Promise<void> =>
   ensureLocalApi().persistence.setClientSettings(settings);
 
 function enqueueClientSettingsPersistence<A>(work: () => Promise<A>): Promise<A> {
-  const result = clientSettingsPersistenceQueue.then(work);
+  pendingClientSettingsWriteCount += 1;
+  const result = clientSettingsPersistenceQueue.then(work).finally(() => {
+    pendingClientSettingsWriteCount -= 1;
+  });
   clientSettingsPersistenceQueue = result.then(
     () => undefined,
     () => undefined,
@@ -227,16 +226,10 @@ export function persistClientSettingsPatch(
         if (clientSettingsHydrationStatus !== "ready") {
           await hydrateClientSettings();
         }
+        replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
       } finally {
         deferredClientSettingsPatchCount -= 1;
       }
-    }
-    // Also reapplies an optimistic patch that a refresh from another tab replaced.
-    const current = getClientSettingsSnapshot();
-    if (
-      !Object.entries(patch).every(([key, value]) => current[key as keyof ClientSettings] === value)
-    ) {
-      replaceClientSettingsSnapshot({ ...current, ...patch });
     }
     await persist(getClientSettingsSnapshot());
   }).catch((error) => {
@@ -813,8 +806,9 @@ export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsHydrationPromise = null;
   clientSettingsPersistenceQueue = Promise.resolve();
   deferredClientSettingsPatchCount = 0;
-  unsubscribeOtherTabClientSettings?.();
-  unsubscribeOtherTabClientSettings = null;
+  pendingClientSettingsWriteCount = 0;
+  stopFollowingOtherWindows?.();
+  stopFollowingOtherWindows = null;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();
 }

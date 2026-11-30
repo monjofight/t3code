@@ -188,12 +188,14 @@ describe("desktop app control server", () => {
         resolveDispatched = resolve;
       });
       const webContents = Object.assign(new NodeEvents.EventEmitter(), {
+        id: 1,
         isDestroyed: () => false,
         send: (channel: string) => {
           if (channel === DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL) resolveDispatched();
         },
       });
 
+      const window = { webContents } as unknown as Electron.BrowserWindow;
       const layer = DesktopAppActivation.layer.pipe(
         Layer.provide(
           Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
@@ -208,7 +210,8 @@ describe("desktop app control server", () => {
         ),
         Layer.provide(
           Layer.succeed(ElectronWindow.ElectronWindow, {
-            main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
+            appWindows: Effect.succeed([window]),
+            appWindowForSender: () => Effect.succeedSome(window),
           } as unknown as ElectronWindow.ElectronWindow["Service"]),
         ),
         Layer.provide(NodeServices.layer),
@@ -217,7 +220,7 @@ describe("desktop app control server", () => {
       yield* Effect.gen(function* () {
         const activation = yield* DesktopAppActivation.DesktopAppActivation;
         yield* activation.start;
-        yield* activation.setRendererReady(true);
+        yield* activation.setRendererReady(true, webContents);
 
         const response = exchange(target.address, request("before-crash", platform));
         yield* Effect.promise(() => dispatched);

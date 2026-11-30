@@ -1,3 +1,4 @@
+import { DesktopConnectionCatalogSaveResult } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -7,6 +8,7 @@ import * as DesktopConnectionCatalogStore from "../../app/DesktopConnectionCatal
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import * as SshOnboardingClaims from "../SshOnboardingClaims.ts";
+import { sendToOtherAppWindows } from "./otherWindows.ts";
 
 export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_CONNECTION_CATALOG_CHANNEL,
@@ -20,17 +22,30 @@ export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
 
 export const setConnectionCatalog = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.SET_CONNECTION_CATALOG_CHANNEL,
-  payload: Schema.Union([
-    Schema.String,
-    Schema.Struct({ catalog: Schema.String, sshTunnelClaim: Schema.String }),
-  ]),
-  result: Schema.Boolean,
-  handler: Effect.fn("desktop.ipc.connectionCatalog.set")(function* (input, event) {
+  payload: Schema.Struct({
+    catalog: Schema.String,
+    previous: Schema.NullOr(Schema.String),
+    sshTunnelClaim: Schema.optionalKey(Schema.String),
+  }),
+  result: DesktopConnectionCatalogSaveResult,
+  handler: Effect.fn("desktop.ipc.connectionCatalog.set")(function* (
+    { catalog, previous, sshTunnelClaim },
+    event,
+  ) {
     const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-    if (typeof input === "string") return yield* store.set(input);
+    const write = store
+      .set(catalog, previous)
+      .pipe(
+        Effect.tap((result) =>
+          result === "saved"
+            ? sendToOtherAppWindows(event?.sender, IpcChannels.CONNECTION_CATALOG_CHANGED_CHANNEL)
+            : Effect.void,
+        ),
+      );
+    if (sshTunnelClaim === undefined) return yield* write;
     const renderer = event === undefined ? undefined : Electron.webContents.fromId(event.sender.id);
     return renderer === undefined
-      ? false
-      : yield* SshOnboardingClaims.save(renderer, input.sshTunnelClaim, store.set(input.catalog));
+      ? "unavailable"
+      : yield* SshOnboardingClaims.save(renderer, sshTunnelClaim, write);
   }),
 });

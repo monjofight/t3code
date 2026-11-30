@@ -33,7 +33,10 @@ it.effect("only drags existing absolute paths from the host environment and app 
           platform,
         } as DesktopEnvironment.DesktopEnvironment["Service"]),
         Effect.provideService(ElectronWindow.ElectronWindow, {
-          main: Effect.succeedSome({ webContents: { id: 1, startDrag } }),
+          appWindowForSender: (sender: { readonly id: number }) =>
+            sender.id === 1 || sender.id === 3
+              ? Effect.succeedSome({ webContents: { id: sender.id, startDrag } })
+              : Effect.succeedNone,
         } as unknown as ElectronWindow.ElectronWindow["Service"]),
       );
     assert.isFalse(yield* run("remote", filePath));
@@ -44,12 +47,14 @@ it.effect("only drags existing absolute paths from the host environment and app 
     assert.strictEqual(startDrag.mock.calls.length, 0);
     assert.isTrue(yield* run("host", filePath));
     assert.isTrue(yield* run("host", filePath, "win32"));
+    assert.isTrue(yield* run("host", filePath, "darwin", 3));
     assert.deepEqual(startDrag.mock.calls, [
+      [{ file: filePath, icon: "file-icon" }],
       [{ file: filePath, icon: "file-icon" }],
       [{ file: filePath, icon: "file-icon" }],
     ]);
     yield* fs.remove(path.join(stateDir, "environment-id"));
     assert.isFalse(yield* run("host", filePath));
-    assert.strictEqual(startDrag.mock.calls.length, 2);
+    assert.strictEqual(startDrag.mock.calls.length, 3);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

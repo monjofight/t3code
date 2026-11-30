@@ -10,6 +10,7 @@ import { createJSONStorage, persist } from "zustand/middleware";
 
 import { useClosedViewStore } from "./closedViewStore";
 import { m } from "./i18n/messages";
+import { syncPersistedStoreAcrossWindows } from "./lib/crossWindowStore";
 import { resolveStorage } from "./lib/storage";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
@@ -1506,6 +1507,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
     },
   ),
 );
+
+syncPersistedStoreAcrossWindows(useRightPanelStore);
 
 useRightPanelStore.subscribe((next, previous) => {
   if (next.closeRevisionByThreadKey === previous.closeRevisionByThreadKey) return;

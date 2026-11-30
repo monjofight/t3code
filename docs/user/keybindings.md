@@ -85,6 +85,7 @@ The last matching rule in `keybindings.json` wins, even across different command
 - `thread.undo` (`mod+z`): Undoes recent sidebar actions (unpin, settle, snooze, archive, discard draft) within 5 seconds, including consecutive actions of the same kind.
 - `navigation.back` (`mod+[`) / `navigation.forward` (`mod+]`): Moves through visited pages.
 - `chat.new` / `chat.newLocal` / `chat.newWithoutProject` (`mod+alt+n`): Start new threads using your [new-thread defaults](./thread-sidebar.md#start-a-thread) or [without a project](./thread-sidebar.md#start-without-a-project).
+- `window.new` (`mod+alt+shift+n`, desktop) / `window.rename` (`mod+alt+shift+w`, desktop): Opens another [window](./windows.md) or [renames](./windows.md#window-titles) the current one. `thread.openInNewWindow` (unbound by default) opens the current thread in its own window.
 
 ## Reserved and platform shortcuts
 

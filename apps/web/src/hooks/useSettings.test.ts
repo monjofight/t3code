@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const persistenceMocks = vi.hoisted(() => ({
   getClientSettings: vi.fn<() => Promise<ClientSettings | null>>(),
   setClientSettings: vi.fn<(settings: ClientSettings) => Promise<void>>(),
+  onClientSettingsChange: vi.fn<(listener: (settings: ClientSettings) => void) => () => void>(),
 }));
 
 vi.mock("~/localApi", () => ({
@@ -26,6 +27,7 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 beforeEach(() => {
   persistenceMocks.getClientSettings.mockReset().mockResolvedValue(null);
   persistenceMocks.setClientSettings.mockReset().mockResolvedValue(undefined);
+  persistenceMocks.onClientSettingsChange.mockReset().mockReturnValue(() => {});
   __resetClientSettingsPersistenceForTests();
 });
 
@@ -41,6 +43,30 @@ describe("client settings hydration", () => {
   };
   const onboardingCompletedAt = "2026-09-05T12:00:00.000Z";
   const complete = (current: ClientSettings) => ({ ...current, onboardingCompletedAt });
+
+  it("adopts settings another window saved, but never over a write in flight", async () => {
+    let otherWindowSaved!: (settings: ClientSettings) => void;
+    persistenceMocks.onClientSettingsChange.mockImplementation((listener) => {
+      otherWindowSaved = listener;
+      return () => {};
+    });
+    await ensureClientSettingsHydrated();
+    otherWindowSaved({ ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" });
+    expect(getClientSettings().timestampFormat).toBe("12-hour");
+
+    let finishWrite!: () => void;
+    persistenceMocks.setClientSettings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishWrite = resolve;
+      }),
+    );
+    const write = persistClientSettingsPatch({ timestampFormat: "24-hour" });
+    // This window saves last, so the other windows adopt its settings in turn.
+    otherWindowSaved({ ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "locale" });
+    expect(getClientSettings().timestampFormat).toBe("24-hour");
+    finishWrite();
+    await write;
+  });
 
   it("waits for saved model preferences before applying the first server edit", async () => {
     const provider = ProviderInstanceId.make("codex_work");
@@ -198,24 +224,21 @@ describe("persistClientSettingsPatch", () => {
 
   // regression: #35010 a save in one tab reverted settings another tab saved after it loaded
   it("keeps a setting another tab saved after this tab loaded", async () => {
-    vi.stubGlobal("window", new EventTarget());
-    try {
-      await ensureClientSettingsHydrated();
-      const otherTabSettings = { ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" as const };
-      persistenceMocks.getClientSettings.mockResolvedValue(otherTabSettings);
-      window.dispatchEvent(
-        Object.assign(new Event("storage"), { key: "t3code:client-settings:v1" }),
-      );
+    let otherWindowSaved!: (settings: ClientSettings) => void;
+    persistenceMocks.onClientSettingsChange.mockImplementation((listener) => {
+      otherWindowSaved = listener;
+      return () => {};
+    });
+    await ensureClientSettingsHydrated();
+    const otherTabSettings = { ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" as const };
+    otherWindowSaved(otherTabSettings);
 
-      await persistClientSettingsPatch({ wordWrap: false });
+    await persistClientSettingsPatch({ wordWrap: false });
 
-      expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith({
-        ...otherTabSettings,
-        wordWrap: false,
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith({
+      ...otherTabSettings,
+      wordWrap: false,
+    });
   });
 });
 

@@ -8,6 +8,9 @@ import * as DesktopClientSettings from "../../settings/DesktopClientSettings.ts"
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
+import { sendToOtherAppWindows } from "./otherWindows.ts";
+
+const encodeClientSettings = Schema.encodeEffect(ClientSettingsSchema);
 
 export const getClientSettings = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_CLIENT_SETTINGS_CHANNEL,
@@ -23,11 +26,16 @@ export const setClientSettings = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.SET_CLIENT_SETTINGS_CHANNEL,
   payload: ClientSettingsSchema,
   result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.clientSettings.set")(function* (settings) {
+  handler: Effect.fn("desktop.ipc.clientSettings.set")(function* (settings, event) {
     const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
     const snapShot = yield* DesktopSnapShot.DesktopSnapShot;
     yield* clientSettings.set(settings);
     yield* snapShot.configure(settings);
     yield* applyLanguage(settings.language);
+    yield* sendToOtherAppWindows(
+      event?.sender,
+      IpcChannels.CLIENT_SETTINGS_CHANGED_CHANNEL,
+      yield* encodeClientSettings(settings),
+    );
   }),
 });

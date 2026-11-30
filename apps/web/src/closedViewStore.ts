@@ -10,6 +10,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
 import { decodeLinkedThreadSurface } from "./linkedThreadSurface";
+import { syncPersistedStoreAcrossWindows } from "./lib/crossWindowStore";
 import { resolveStorage } from "./lib/storage";
 import { randomUUID } from "./lib/utils";
 import { decodeThreadSurface, type RightPanelSurface } from "./rightPanelStore";
@@ -172,3 +173,5 @@ export const useClosedViewStore = create<ClosedViewStoreState>()(
     },
   ),
 );
+
+syncPersistedStoreAcrossWindows(useClosedViewStore);
